@@ -6,7 +6,8 @@
 // License        : MIT. Copyright (c) 2026 Aroun Demeure
 // SPDX-License-Identifier: MIT
 // =====================================================================================================================
-// Full Llama-3.2-1B-Instruct autoregressive decode on 1xB200 (Pure SASS)
+// Full Llama-3.2-1B-Instruct autoregressive decode on 1xB200
+// Only 1629 SASS instructions which easily fit in the instruction cache
 // 16L, H=2048, FFN=8192, 32Q/8KV, hd=64, 128,256 vocab, tied embeddings, RoPE theta=500000, RMSNorm eps=1e-5, ctx 128K)
 //
 // BENCHMARKS — 148 Persistent CTAs (74/die), cluster=[2,1,1]:
