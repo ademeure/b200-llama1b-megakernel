@@ -1,12 +1,16 @@
 // =====================================================================================================================
 // Llama-3.2-1B Dual-Die Single-GPU (1x B200) Decode Megakernel — Single-Block Pure SASS (Uncompressed 16.0 bpw BF16)
 // =====================================================================================================================
-// Full Llama-3.2-1B-Instruct autoregressive decode (16L, H=2048, FFN=8192, 32Q/8KV, hd=64, 128,256 vocab, tied
-// embeddings, RoPE theta=500000, RMSNorm eps=1e-5, ctx 1..131,072) on a SINGLE NVIDIA B200 GPU (dual-die package)
-// written as ONE bare `__sass__` block with zero CUDA fallback, zero spills, and zero body NOPs. Pinned pure-CUDA ref:
-// `megakernel_llama3_sota_ref` — press Run / Compare on B200 to verify.
+// Implementation : Gemini 4 Neon (+ Opus 5.5 + Astra 6.2)
+// Architecture   : Arun Demeure
+// License        : MIT. Copyright (c) 2026 Aroun Demeure
+// SPDX-License-Identifier: MIT
+// =====================================================================================================================
+// Full Llama-3.2-1B-Instruct autoregressive decode on 1xB200 (Pure SASS)
+// 16L, H=2048, FFN=8192, 32Q/8KV, hd=64, 128,256 vocab, tied embeddings, RoPE theta=500000, RMSNorm eps=1e-5, ctx 128K)
 //
-// VERIFIED 1x NVIDIA B200 (Dual-Die Single-GPU, sm_100a) BENCHMARKS — 148 Persistent CTAs (74/die), cluster=[2,1,1]:
+// BENCHMARKS — 148 Persistent CTAs (74/die), cluster=[2,1,1]:
+//
 //   Workload              Latency       Throughput     HBM3e BW    Notes
 //   ------------------  ------------   ------------   ----------   ----------------------------------------------------
 //   ctx =    32 (s127)  329.72 us/tok  3,033 tok/s    7.51 TB/s    RESULTS.md 127-step decode; NCU 98.3% peak HBM3e BW
