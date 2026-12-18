@@ -1,0 +1,2 @@
+Upstream: https://github.com/msaroufim/megakernels-vs-cuda-graphs
+Commit: 2ff7b2f788b3fb5435328f7b7eab50d21a8de44d

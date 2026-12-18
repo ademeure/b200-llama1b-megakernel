@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+cache/
+results/
+fixtures/
+*.pt
+*.bin
+*.safetensors
+.DS_Store
