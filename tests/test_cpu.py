@@ -109,7 +109,7 @@ def test_rope_and_kv_split() -> None:
 
 def test_cubin_checksums() -> None:
     sums = (ROOT / "kernels" / "SHA256SUMS").read_text().strip().splitlines()
-    assert len(sums) == 4
+    assert len(sums) == 14
     for line in sums:
         want, fname = line.split()
         got = hashlib.sha256((ROOT / "kernels" / fname).read_bytes()).hexdigest()

@@ -37,7 +37,6 @@ from typing import Any
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from cuda_graph_baseline import CudaGraphLlama1B
 from metrics import hierarchical_speedup_ci, logit_metrics, paired_error_summary
 from packer import (
     DEFAULT_MODEL,
@@ -369,6 +368,7 @@ def run_single_process(
     arm_meta: dict[str, Any] = {}
 
     if "cuda_graph" in arms_names:
+        from cuda_graph_baseline import CudaGraphLlama1B
         weights = load_hf_weights(model_dir)
         hf_cfg = json.loads((model_dir / "config.json").read_text())
         cg = CudaGraphLlama1B(weights, hf_config=hf_cfg, max_ctx=args.max_ctx)
@@ -699,9 +699,9 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="RESULTS.md-comparable B200 Llama-3.2-1B benchmark & fidelity suite")
-    p.add_argument("--model", default=DEFAULT_MODEL, help="HF model ID or local path")
-    p.add_argument("--arms", default="cuda_graph,bf16,f8c12", help="Comma-separated arms: cuda_graph,bf16,f8c12")
+    p = argparse.ArgumentParser(description="RESULTS.md-comparable B200 Llama-3.2-1B / GPT-2 benchmark & fidelity suite")
+    p.add_argument("--model", default=DEFAULT_MODEL, help="HF model ID or local path (Llama-3.2-1B, gpt2, gpt2-xl)")
+    p.add_argument("--arms", default="auto", help="Comma-separated arms (default: auto per model)")
     p.add_argument("--split", choices=["validation", "development", "all"], default="validation")
     p.add_argument("--prompts", type=int, default=None, help="Limit number of prompts (default: all 8 in validation)")
     p.add_argument("--processes", type=int, default=1, help="Fresh paired processes per prompt (3 matches RESULTS.md)")
@@ -717,6 +717,13 @@ def main() -> None:
     p.add_argument("--allow-unplaced", action="store_true", help="Allow unplaced fallback on driver < 13.4")
     p.add_argument("--_worker-replicate", type=int, default=None, help=argparse.SUPPRESS)
     args = p.parse_args()
+
+    from bench_gpt2 import is_gpt2_model, run_gpt2_bench
+    if is_gpt2_model(args.model):
+        run_gpt2_bench(args)
+        return
+    if args.arms.strip().lower() == "auto":
+        args.arms = "cuda_graph,bf16,f8c12"
 
     out_dir = Path(args.out) if args.out else Path("results") / f"run_{int(time.time())}"
     out_dir.mkdir(parents=True, exist_ok=True)

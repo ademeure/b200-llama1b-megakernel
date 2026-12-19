@@ -51,7 +51,7 @@ image = (
     .add_local_dir(
         str(REPO_ROOT),
         remote_path="/app",
-        ignore=["cache", "fixtures", "results", ".git", "__pycache__", "*.pyc"],
+        ignore=["cache", "fixtures", "results", "scratch", "ref", ".git", "__pycache__", "*.pyc"],
     )
 )
 
@@ -98,20 +98,25 @@ def main(
     max_tokens: int = 128,
     chunk: int = 128,
     verify: bool = False,
-    arms: str = "cuda_graph,bf16,f8c12",
+    arms: str = "auto",
     split: str = "validation",
     prompts: int = 2,
     processes: int = 1,
     warmup: int = 2,
     samples: int = 4,
+    cache_dir: str = "",
     allow_unplaced: bool = False,
 ) -> None:
+    mlow = model.strip().lower().rstrip("/")
+    is_gpt2 = mlow in ("gpt2", "openai-community/gpt2", "gpt2-xl", "openai-community/gpt2-xl")
+    eff_cache = cache_dir or ("/vol/gpt2_packed" if is_gpt2 else "/vol/cache")
+    tag = "gpt2-xl" if "gpt2-xl" in mlow else ("gpt2" if is_gpt2 else "latest")
     if mode == "chat":
         argv = [
             "chat.py",
             "--engine", engine,
             "--model", model,
-            "--cache-dir", "/vol/cache",
+            "--cache-dir", eff_cache,
             "--prompt", prompt,
             "--max-tokens", str(max_tokens),
             "--chunk", str(chunk),
@@ -130,9 +135,9 @@ def main(
             "--processes", str(processes),
             "--warmup", str(warmup),
             "--samples", str(samples),
-            "--cache-dir", "/vol/cache",
+            "--cache-dir", eff_cache,
             "--fixture-dir", "/vol/fixtures",
-            "--out", "/vol/results/latest",
+            "--out", f"/vol/results/{tag}",
         ]
         if allow_unplaced:
             argv.append("--allow-unplaced")
