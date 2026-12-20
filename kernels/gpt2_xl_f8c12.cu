@@ -14,16 +14,15 @@
 //   - Pre-loop lane-sharded multi-iter em0 load (1 LDG.E.64.CONSTANT/task; 0 LDG.E.64 inside loop) + early Next B0.
 //   - 4-warp parallel tied wte embedding decode in W8..11 (Cases A/B/C) + W8 escape patch into mha_merge SMEM.
 //
-// Pass 10D Architecture (Single `__sass__` block, 0 spills, 0 pin overrides, REG:122, 3,182/3,198 insns):
-//   - Static-W14 (0 ATOMG, 0 tq_take) Wave-0 All-ATTN + act_full[ep&3][5] L->L+1 gate + 6-slot ns=3 HMMA (192 KiB)
-//   - Exact fractional W13 recurrence (D0=712.5, D1=693.75 u/L) + tight {S1 Y} unpack + single-fence cnt>=2 escapes
-//   - Early ln_part before h_buf STGs + safe SM>=70 W12 layer_free wait (act_full[b][8]) + balanced FC/lockstep DN
-//   - VERIFIED 1x B200 (Dual-Die Single-GPU, 78/70 SKU, cl=4, pf=1024, smem=192 KiB, 5w+10t, diff=0.0 vs bf16):
-//     c32_s16=474.95us (2,105.5 tok/s, 6.548 TB/s eq; pf=896: 474.23us) | c32_s127=486.14us (2,057.0 tok/s, 6.397 eq)
-//     c512_s16=536.80us (1,862.9 tok/s, 5.794 TB/s eq) | c896_s127=553.01us (1,808.3 eq; pf=1152: 551.25us/5.642 eq)
-//     NCU c32_s16: 2351.49 MB/st, 4.853 TB/s actual (59.4%), L2=50.8%, no_inst=1.53% (-24.7% DRAM vs bf16)
-//     NCU c896_s127: 2630.25 MB/st, 4.704 TB/s actual (57.5%), L2=52.2%, no_inst=1.57% (-22.7% DRAM vs bf16)
-//     chat --verify: 2,098.1 tok/s (6.525 TB/s eq), 32/32 exact vs HF BF16; beats bf16 on ALL 4 shapes (-3..-20 us!)
+// V4 Architecture (Single `__sass__` block, 0 spills, 0 pin overrides, REG:122, 3,268/3,283 insns):
+//   - XL-1 (ns==1: 1t Q + 2t KV), XL-4b (cl=4 2-way QKV/FC/LM + [R24] backoff), XL-5 (1-task batched LM + .LTC256B),
+//     XL-6 (cold reloc after EXIT), XL-7 (adaptive pfw: 1024 for pos+steps<=256, 1 LM-only W13 for >256), {S- R5} pin.
+//   - VERIFIED 1x B200 (Dual-Die Single-GPU, 78/70 SKU, cl=4, 5w+10t, diff=0.0 vs bf16):
+//     c32_s16=464.01us (2,155.1 tok/s, 6.702 eq) | c32_s127=466.61us (2,143.1 tok/s, 6.665 eq)
+//     c512_s16=525.20us (1,904.1 tok/s, 5.922 eq) | c896_s127=541.68us (1,846.1 tok/s, 5.741 eq, -46.1us vs bf16!)
+//     NCU c32_s16: R=2351.17 W=3.14 TOT=2354.31 MB/st, 4.999 TB/s act, 6.604 eq, L2=50.79%
+//     NCU c896_s127: R=2612.23 W=1.26 TOT=2613.49 MB/st, 4.801 TB/s act, 5.713 eq, L2=25.60% (LM-only W13!)
+//     chat --verify (33 tok): 461.39us (2,167.4 tok/s, 6.741 eq), 33/33 exact vs HF BF16, eq_bf16=True
 //
 // KERNEL ABI (c[0x0], 27 params, verified via cuobjdump on sm_100a):
 //   0x348:&mw0 (+0x80 mw1, +0x100 mkv0, +0x180 mkv1)
@@ -160,6 +159,9 @@ constexpr MkConstXL make_mk_const_xl() {
     if (i == 99u) exp = 12u;                                             // w011_bar (+0x318, 12w MHA)
     if (i >= 28u && i < 32u) exp = 13u;                                  // tq_empty[4]
     if ((i >= 37u && i < 41u) || (i >= 45u && i < 47u)) exp = 7u;        // cl=4: 2*4 - 1 = 7
+    if (i == 49u || i == 58u || i == 67u || i == 76u ||                    // act_full[0..3][0] QKV
+        i == 52u || i == 61u || i == 70u || i == 79u ||                    // act_full[0..3][3] FC
+        i == 85u || i == 87u) exp = 2u;                                    // act_lm_full[0..1][0] LM
     uint32_t enc = 0x100000u - exp;
     uint64_t w = (uint64_t(enc << 11) << 32) | uint64_t(enc << 1);
     if ((i >= 8u && i < 16u) || (i >= 20u && i < 24u) || (i >= 28u && i < 32u) || i == 36u) {
@@ -272,6 +274,14 @@ constexpr MkConstXL make_mk_const_xl() {
     for (uint32_t i = 10; i < 30u; ++i) {
       uint32_t j = dn2[i];
       t.layer_tasks[side][cur++] = {4u, (8u << 16) | j, (dn_st + j * 4u) << 16, dn_base + j * 300u};
+    }
+    // XL-1: n_splits==1 fast QKV @ [272..375] (1t Q + 2t KV so ATTN starts 2 stages earlier!).
+    uint32_t q1 = 272u;
+    for (uint32_t t0 = 0u; t0 < q_tiles; ++t0) {
+      t.layer_tasks[side][q1++] = {0u, (2u << 16) | t0, (t0 * 2u) << 16, t0 * 150u};
+    }
+    for (uint32_t t0 = q_tiles; t0 < qkv_m; t0 += 2u) {
+      t.layer_tasks[side][q1++] = {0u, (4u << 16) | t0, (t0 * 2u) << 16, t0 * 150u};
     }
   }
   return t;
@@ -552,23 +562,30 @@ gpt2_xl_f8c12_mk(
     UISETP.NE.U32.AND UP3, UPT, UR33, URZ, UP3
     UMOV UR37, URZ
     @UP3 UMOV UR37, 0x1
-    // Single REDG.E.ADD per task on my_set == 1 && P5; R10 holds consumed_256B (F8C12 3:4!).
+    // XL-5: UR62=is_lm, UR60=w_byte_stride (150*256B * (is_lm?die_sms:1)), UR61=em_stride.
+    UISETP.EQ.U32.AND UP3, UPT, UR47, 0x5, UPT
+    UMOV UR62, URZ
+    @UP3 UMOV UR62, 0x1
+    UMOV UR60, 0x9600
+    @UP3 UIMAD UR60, UR6, 0x9600, URZ
+    UMOV UR61, 0x40
+    @UP3 USHF.L.U32 UR61, UR6, 0x6, URZ
+    // Single REDG.E.ADD per layer task, or every 2 LM tiles on my_set == 1 && P5.
     UISETP.NE.U32.AND UP3, UPT, UR33, URZ, UPT
     UMOV UR39, URZ
     @UP3 UMOV UR39, 0x1
-    ISETP.NE.U32.AND P2, PT, RZ, UR39, P5               // P2 = fires single REDG.E.ADD per task
+    ISETP.NE.U32.AND P2, PT, RZ, UR39, P5
     UIMAD UR39, UR50, 0x4b, URZ                         // stages * 75 (150, 300, or 450)
     @UP0 UMOV UR39, 0x9c                                // paired O Die 0 = 156 (2 * 78)
     UISETP.NE.U32.AND UP3, UPT, UR24, URZ, UP0
     @UP3 UMOV UR39, 0x90                                // paired O Die 1 = 144 (2 * 72)
-    MOV R10, UR39                                       // Save consumed_256B in R10 (keeps R26:27 free!)
-    // Pre-loop: compute B0 + lane-sharded multi-iter StageWarpMeta ptrs (lanes 0..n_iters-1 load all 1..3 iters!).
+    MOV R10, UR39
     MOV R26, UR55
-    MOV R28, UR58                                       // stage_idx0 = base_stage + my_set
-    UMOV UR58, URZ                                      // UR58 = iter_idx (0, 1, 2) inside xl_w07_iter_loop
-    IMAD.WIDE.U32 R22, R26.reuse, 0x100, R20            // R22:23 = w_own_lane32 + w_off_256 * 256 (B0/B1 low)
-    IMAD.WIDE.U32 R28, R28, 0x20, R18                   // R28:29 = &em_own[stage_idx0][q]
-    IMAD.WIDE.U32 R28, R17.reuse, 0x40, R28             // Lane i -> &em_own[stage_idx0 + 2*i][q] (stride 64 B!)
+    MOV R28, UR58
+    UMOV UR58, URZ
+    IMAD.WIDE.U32 R22, R26.reuse, 0x100, R20
+    IMAD.WIDE.U32 R28, R28, 0x20, R18
+    IMAD.WIDE.U32 R28, R17, UR61, R28                   // lane i -> em_own[stage + 2*i*(is_lm?S:1)]
     ISETP.LT.U32.AND P0, PT, R17, UR31, PT              // Active lanes = 0..n_iters-1 (1..3 lanes only!)
     // Iter-0 Batch 0 + ALL iters' StageWarpMeta issued ONCE before loop (0 LDG.E.64 inside loop!).
     LDG.E.NA.ENL2.LTC256B.256.CONSTANT R36, R32, desc[UR44][R22.64] {S4 W4 R- B0,1,2,3,4,5}  // B0 low s4=0 (w0..1)
@@ -592,7 +609,7 @@ gpt2_xl_f8c12_mk(
     @UP2 UMOV UR39, 0x1
     ISETP.NE.U32.AND P0, PT, RZ, UR39, PT
     LDG.E.NA.ENL2.LTC256B.256.CONSTANT R52, R48, desc[UR44][R22.64+0x3000] {S4 W5 R2 B-}     // B1 low (w4..5)
-    LDG.E.128.CONSTANT R72, desc[UR44][R62.64+0x4000] {S1 W5 R2 B-}                          // B1 nib (w4..5)
+    LDG.E.NA.LTC256B.128.CONSTANT R72, desc[UR44][R62.64+0x4000] {S1 W5 R2 B-}               // B1 nib (w4..5)
     @P0 LDG.E.64.CONSTANT R56, desc[UR44][R58.64+0x4800] {S4 W5 R2 B-}                       // B2 low (w6 h0)
     @P0 LDG.E.CONSTANT    R76, desc[UR44][R60.64+0x4c00] {S1 W5 R2 B-}                       // B2 nib (w6 h0)
     // Broadcast current iter's StageWarpMeta from lane-sharded R30:R31 (iter 0 waits B3 once; iters 1..3: 0 cy!).
@@ -654,7 +671,7 @@ gpt2_xl_f8c12_mk(
     @!P1 BRA.U.ANY xl_w07_wait_ae
     STTM.x16 tmem[UR54], R80 {S1 W- R0 B-}                  // Store waves 0..1 (cols +0..+15) -> TMEM
     // Drain B2 (frees R2 from B1 + prev STTM.x16 R96), advance R22:23, fire Next B0 low s4=0!
-    @P6 IADD3 R22, P0, PT, R22, 0x9600, RZ {S4 Y W- R- B2}  // B0/B1 low ptr += 38,400 B (wait B2!)
+    @P6 IADD3 R22, P0, PT, R22, UR60, RZ {S4 Y W- R- B2}    // B0/B1 low ptr += stride (wait B2!)
     @P6 IADD3.X R23, PT, PT, R23, RZ, RZ, P0, !PT {S2 Y}
     // Unpack Block 0 waves 2..3 (low=R40..47, nib=R68..71 -> R96..R111; NO B0 wait!).
     LOP3.LUT R113, R68, 0x87878787, RZ, 0xc0, !PT {S2 Y}    // w2 h0 e0..3 LO (hides IADD3.X -> LDG!)
@@ -679,18 +696,18 @@ gpt2_xl_f8c12_mk(
     IMAD.IADD R114, R13, 0x1, R114 {S1 Y}
     PRMT R97,  R40, 0x7362, R113 {S1 Y}                     // w2 h0 e2..3
     UIADD3 UR26, UPT, UPT, UR26, 0x2, URZ {S1 Y}            // slot += 2 (hoisted early!)
-    @P6 IADD3 R62, P0, PT, R62, 0x9600, RZ {S2 Y}           // B1 nib ptr += 38,400 B (B2 already drained!)
+    @P6 IADD3 R62, P0, PT, R62, UR60, RZ {S2 Y}             // B1 nib ptr += stride (B2 drained!)
     PRMT R98,  R41, 0x5140, R115 {S2 Y}                     // w2 h0 e4..5
     @P6 IADD3.X R63, PT, PT, R63, RZ, RZ, P0, !PT {S1 Y}
     IMAD.IADD R116, R13, 0x1, R116 {S1 Y}
     PRMT R99,  R41, 0x7362, R115 {S2 Y}                     // w2 h0 e6..7
-    @P6 IADD3 R58, P0, PT, R58, 0x9600, RZ {S2 Y}           // B2 low ptr += 38,400 B
+    @P6 IADD3 R58, P0, PT, R58, UR60, RZ {S2 Y}             // B2 low ptr += stride
     PRMT R104, R44, 0x5140, R117 {S2 Y}                     // w3 h0 e0..1
     @P6 IADD3.X R59, PT, PT, R59, RZ, RZ, P0, !PT {S1 Y}
     IMAD.IADD R14,  R13, 0x1, R14 {S1 Y}
     PRMT R105, R44, 0x7362, R117 {S1 Y}                     // w3 h0 e2..3
     UISETP.GE.U32.AND UP0, UPT, UR26, 0x8, UPT {S1 Y}       // slot >= 8? (hoisted early!)
-    @P6 IADD3 R60, P0, PT, R60, 0x9600, RZ {S2 Y}           // B2 nib ptr += 38,400 B
+    @P6 IADD3 R60, P0, PT, R60, UR60, RZ {S2 Y}             // B2 nib ptr += stride
     PRMT R106, R45, 0x5140, R15 {S2 Y}                      // w3 h0 e4..5
     @P6 IADD3.X R61, PT, PT, R61, RZ, RZ, P0, !PT {S1 Y}
     IMAD.IADD R12,  R13, 0x1, R12 {S1 Y}
@@ -766,9 +783,21 @@ gpt2_xl_f8c12_mk(
     FENCE.VIEW.ASYNC.T {S2 W5 R- B-}                        // Fence STTMs on W5
     xl_w07_signal_af:
     @P4 SYNCS.ARRIVE.TRANS64.A1T0 RZ, [UR34], RZ {S1 W- R0 B5}  // Wait ONLY B5 (FENCE)
+    UISETP.NE.U32.AND UP0, UPT, UR62, URZ, UPT          // is_lm?
+    BRA.U !UP0, xl_w07_no_lm_redg
+    ULOP3.LUT UP1, URZ, UR58, 0x1, URZ, 0xc0, !UPT      // odd incremented iter?
+    UMOV UR39, 0x12c                                    // 2 LM tiles = 300 x 256B
+    @UP1 UMOV UR39, 0x96                                // odd tail tile = 150 x 256B
+    UPLOP3.LUT UP0, UPT, !UP1, UP4, UPT, 0xfc, 0x0      // even iter || is_last_iter
+    BRA.U !UP0, xl_w07_iter_loop
+    MOV R10, UR39
+    @P2 REDG.E.ADD.STRONG.GPU [RZ.U32+UR10+0x80], R10
+    BRA.U !UP4, xl_w07_iter_loop
+    BRA.U xl_tq_dequeue {S5 W- R- B0,2,4}
+    xl_w07_no_lm_redg:
     BRA.U !UP4, xl_w07_iter_loop                            // Next stage
-    @P2 REDG.E.ADD.STRONG.GPU [RZ.U32+UR10+0x80], R10   // 1 atomic/task (F8C12 3:4 consumed_256B!)
-    BRA.U xl_tq_dequeue {S5 W- R- B0,2,4}               // drain static-CFG SB0/2/4 (0 runtime cycles!)
+    @P2 REDG.E.ADD.STRONG.GPU [RZ.U32+UR10+0x80], R10
+    BRA.U xl_tq_dequeue {S5 W- R- B0,2,4}
 
     xl_w07_check_attn12:
     LDCU UR35, c[0x0][0x5ec]
@@ -795,105 +824,6 @@ gpt2_xl_f8c12_mk(
     @P4 STS.64 [UR36+0x780], R24                        // Save W0..7 {slot, lap} across 12w HMMA MHA
     BRA.U xl_mha_hmma
 
-
-    // ---- W0..7 Cold Direct-TMEM Lossless Escape Patcher (cnt==1 fast exit + >32 outer batch loop) ----
-    xl_w07_patch_escapes_cold:
-    FENCE.VIEW.ASYNC.T {S2 W5 R- B-}                    // Fence STTM #0/#1/#2 in parallel with decode below!
-    UISETP.GT.U32.AND UP0, UPT, UR36, 0x1, UPT          // cnt >= 2 -> single-fence batch (skip e=0 FENCE!)
-    UMOV UR37, URZ
-    BRA.U UP0, xl_w07_esc_batch_setup
-    @P4 R2UR UR38, R24 {S13 Y W- R- B1}                 // e==0: broadcast lane 0 esc[0] (wait ONLY B1!)
-    ULOP3.LUT UP0, URZ, UR38, 0x1, URZ, 0xc0, !UPT      // UP0 = is_hi16 = k12 & 1
-    USHF.R.U32.HI UR40, URZ, 0x4, UR38                  // rec >> 4
-    ULOP3.LUT UR40, UR40, 0x3c, URZ, 0xc0, !UPT         // ((k12 >> 6) << 2)
-    USHF.R.U32.HI UR41, URZ, 0x1, UR38                  // rec >> 1
-    ULOP3.LUT UR33, UR41, 0x3, URZ, 0xc0, !UPT          // (k12 >> 1) & 3
-    ULOP3.LUT UR40, UR40, UR33, URZ, 0xfc, !UPT         // tmem_col = ((k12>>4)&0x3C) | ((k12>>1)&3) in 0..55
-    UIADD3 UR40, UPT, UPT, UR40, UR54, URZ              // UR40 = a_slot + tmem_col
-    ULOP3.LUT UR41, UR41, 0x1c, URZ, 0xc0, !UPT         // ((k12 >> 3) & 7) << 2 = j << 2
-    USHF.R.U32.HI UR33, URZ, 0xc, UR38                  // rec >> 12
-    ULOP3.LUT UR33, UR33, 0x3, URZ, 0xc0, !UPT          // r4 = (rec >> 12) & 3
-    ULOP3.LUT UR41, UR41, UR33, URZ, 0xfc, !UPT         // target_lane = (j << 2) | r4 in 0..31
-    ISETP.EQ.U32.AND P0, PT, R17, UR41, PT              // P0 = (lane == target_lane)
-    USHF.R.U32.HI UR33, URZ, 0x10, UR38                 // true_u16 = rec >> 16
-    MOV R116, UR33
-    UMOV UR33, 0x3254                                   // PRMT selector: lo16
-    @UP0 UMOV UR33, 0x5410                              // PRMT selector: hi16
-    LDTM R115, tmem[UR40] {S1 W2 R- B5}                 // Wait ONLY B5 (FENCE); write W2
-    UISETP.EQ.U32.AND UP0, UPT, UR36, 0x1, UPT          // cnt == 1 fast exit?
-    @P0 PRMT R115, R115, UR33, R116 {S5 W- R- B2}       // Wait B2 (LDTM)
-    STTM tmem[UR40], R115 {S2 W- R2 B-}                 // Read-track R2 (S2 satisfies S7 before B2)
-    FENCE.VIEW.ASYNC.T {S3 W5 R- B2}                    // Fence STTM on W5 & drain SB2!
-    BRA.U UP0, xl_w07_signal_af
-    UMOV UR37, 0x1                                      // e_in_batch = 1 (e==0 already patched & fenced!)
-    xl_w07_esc_batch_setup:
-    // Parallel 32-lane pre-decode of R24 (preserve R112 = hb4 across multi-iter tasks!).
-    SHF.R.U32.HI R117, RZ, 0x4, R24.reuse {S2 W- R- B1} // R24 >> 4
-    SHF.R.U32.HI R113, RZ, 0x1, R24.reuse               // R24 >> 1
-    SHF.R.U32.HI R114, RZ, 0x6, R24.reuse               // (r4 << 12) >> 6 = r4 << 6 (bits [7:6])
-    SHF.L.U32    R115, R24.reuse, 0xb, RZ               // is_hi16 << 11 (bit [11])
-    LOP3.LUT     R117, R117, 0x3c, RZ, 0xc0, !PT        // (k12 >> 4) & 0x3C
-    LOP3.LUT     R116, R113.reuse, 0x3, RZ, 0xc0, !PT   // (k12 >> 1) & 3
-    LOP3.LUT     R113, R113, 0x1c, RZ, 0xc0, !PT        // j << 2 = (k12 >> 1) & 0x1C
-    LOP3.LUT     R114, R114, 0xc0, RZ, 0xc0, !PT        // r4 << 6
-    LOP3.LUT     R115, R115, 0x800, RZ, 0xc0, !PT       // is_hi16 << 11
-    LOP3.LUT     R117, R117, R116, R115, 0xfe, !PT      // (is_hi16 << 11) | tmem_col
-    SHF.L.U32    R113, R113, 0x6, RZ                    // j << 8 (bits [10:8])
-    LOP3.LUT     R24,  R24, 0xffff0000, RZ, 0xc0, !PT   // keep true_u16 in [31:16]
-    LOP3.LUT     R113, R113, R114, R117, 0xfe, !PT      // (is_hi16<<11) | (target_lane<<6) | tmem_col
-    LOP3.LUT     R24,  R24, R113, RZ, 0xfc, !PT         // R24 = packed escape record!
-    UIADD3 UR53, UPT, UPT, UR36, URZ, URZ               // batch_cnt = rem_cnt
-    UISETP.GT.U32.AND UP0, UPT, UR53, 0x20, UPT
-    @UP0 UMOV UR53, 0x20                                // Clamp batch_cnt = min(rem_cnt, 32)
-    UMOV UR48, URZ                                      // dirty_col_lo = 0 (prior FENCE cleaned all cols!)
-    UMOV UR49, URZ                                      // dirty_col_hi = 0
-    MOV R113, UR37                                      // Prime first escape of batch into UR38
-    SHFL.IDX PT, R114, R24, R113, 0x1f {S2 W1 R- B-}
-    R2UR UR38, R114 {S13 Y W- R- B1}
-
-    xl_w07_esc_inner_loop:
-    // Decode packed UR38 in 6 uniform insns + overlap next SHFL/R2UR inside LDTM shadow (0 inner FENCE on 98%!).
-    UIADD3 UR37, UPT, UPT, UR37, 0x1, URZ               // next_e = e + 1
-    UISETP.LT.U32.AND UP5, UPT, UR37, UR53, UPT         // UP5 = has_next
-    ULOP3.LUT UR40, UR38, 0x3f, URZ, 0xc0, !UPT         // col = UR38 & 0x3F (0..55)
-    USHF.R.U32.HI UR41, URZ, 0x6, UR38
-    ULOP3.LUT UR41, UR41, 0x1f, URZ, 0xc0, !UPT         // target_lane = (UR38 >> 6) & 0x1F
-    ULOP3.LUT UP0, URZ, UR38, 0x800, URZ, 0xc0, !UPT    // UP0 = is_hi16
-    USHF.R.U32.HI UR33, URZ, 0x10, UR38                 // true_u16 = UR38 >> 16
-    MOV R113, UR37                                      // next_e -> R113 (safe mod-32 for SHFL)
-    UISETP.GE.U32.AND UP1, UPT, UR40, 0x20, UPT         // col >= 32?
-    UBMSK.W UR39, UR40, 0x1                             // bit = 1 << (col & 31) (wrap for col >= 32!)
-    USEL UR50, UR49, UR48, UP1                          // dirty word for col
-    ULOP3.LUT UP6, URZ, UR50, UR39, URZ, 0xc0, !UPT     // UP6 = same-col repeat in this batch?
-    UIADD3 UR40, UPT, UPT, UR40, UR54, URZ              // UR40 = a_slot + col
-    ISETP.EQ.U32.AND P0, PT, R17, UR41, PT              // P0 = (lane == target_lane)
-    MOV R116, UR33                                      // true_u16
-    UMOV UR33, 0x3254
-    @UP0 UMOV UR33, 0x5410
-    SHFL.IDX PT, R114, R24, R113, 0x1f {S2 W1 R- B-}    // Launch next escape SHFL BEFORE LDTM!
-    BRA.U !UP6, xl_w07_esc_no_fence                     // 98% distinct col -> SKIP FENCE!
-    FENCE.VIEW.ASYNC.T {S2 W5 R- B-}                    // 2% same-col repeat -> fence prior STTMs & clear mask
-    UMOV UR48, URZ
-    UMOV UR49, URZ
-    xl_w07_esc_no_fence:
-    LDTM R115, tmem[UR40] {S1 W2 R- B2,5}               // Wait B2 (prev STTM R115 read) & B5 (FENCE); write W2
-    @!UP1 ULOP3.LUT UR48, UR48, UR39, URZ, 0xfc, !UPT   // Mark col dirty in UR48:UR49 (hidden in LDTM!)
-    @UP1  ULOP3.LUT UR49, UR49, UR39, URZ, 0xfc, !UPT
-    R2UR UR38, R114 {S2 W- R- B1}                       // Receive next escape (hidden in LDTM; drains W1!)
-    @P0 PRMT R115, R115, UR33, R116 {S5 W- R- B2}       // Wait B2 (LDTM) & patch target lane
-    STTM tmem[UR40], R115 {S1 W- R2 B-}                 // Async TMEM store (read-track R2; no inner FENCE!)
-    BRA.U UP5, xl_w07_esc_inner_loop
-    FENCE.VIEW.ASYNC.T {S2 W5 R- B2}                    // Single FENCE & drain SB2 for escape batch!
-    UISETP.LE.U32.AND UP0, UPT, UR36, 0x20, UPT
-    BRA.U UP0, xl_w07_signal_af
-    UIADD3 UR36, UPT, UPT, UR36, -0x20, URZ             // rem_cnt -= 32
-    UIADD3 UR35, UPT, UPT, UR35, 0x20, URZ              // warp_esc_off += 32
-    IADD3 R25, R17.reuse, UR35, RZ
-    ISETP.LT.U32.AND P0, PT, R17, UR36, PT
-    IMAD.WIDE.U32 R26, R25, 0x4, R118
-    @P0 LDG.E R24, desc[UR42][R26.64] {S1 W1 R- B-}     // Next batch (W1, NEVER W4!)
-    UMOV UR37, URZ
-    BRA.U xl_w07_esc_batch_setup
 
     // =================================================================================================================
     // ENGINE 2: [W12] tcgen05 Tensor Core Engine (kWS=8 x 56 cols, 6 / 6.5 waves, local-first cids)
@@ -1110,7 +1040,8 @@ gpt2_xl_f8c12_mk(
     UIMAD UR37, UR7, UR36, URZ                          // UR37 = kv_u_layer = n_h_loc * kv_blks64
     @!UP1 UMOV UR37, URZ                                // max_cur_pos < 128: W13 flat fast path!
     USHF.R.U32.HI UR38, URZ, 0x1, UR37                  // 16 KiB KV = 0.5x 32 KiB weight unit
-    UIADD3 UR18, UPT, UPT, UR18, UR38, URZ              // Compensate pf_window for kv_u_layer/2
+    UISETP.EQ.U32.AND UP0, UPT, UR18, 0x1, UPT          // XL-7: pfw==1 -> LM-only mode!
+    @!UP0 UIADD3 UR18, UPT, UPT, UR18, UR38, URZ        // Compensate pf_window for kv_u_layer/2
     UISETP.EQ.U32.AND UP0, UPT, UR24, URZ, UPT
     UMOV UR39, 0x2b5                                    // D1 base w_u_layer = 693 (exact 693.75!)
     @UP0 UMOV UR39, 0x2c8                               // D0 base w_u_layer = 712 (exact 712.5!)
@@ -1129,6 +1060,8 @@ gpt2_xl_f8c12_mk(
     USHF.R.U32.HI UR21, URZ, 0x1, UR18
     UISETP.LT.U32.AND UP0, UPT, UR21, 0x100, UPT
     USEL UR21, UR21, 0x100, UP0
+    UISETP.EQ.U32.AND UP0, UPT, UR18, 0x1, UPT
+    @UP0 UMOV UR21, 0x140                               // XL-7: jump +320 straight to LM start!
     // start_lead = min(192, pf_window_units >> 2)
     USHF.R.U32.HI UR46, URZ, 0x2, UR18
     MOV R26, UR46
@@ -1160,6 +1093,8 @@ gpt2_xl_f8c12_mk(
     @P4 R2UR UR29, R24
     USHF.R.U32.HI UR29, URZ, 0x7, UR29                  // consumed_units = consumed_256B >> 7
     UIADD3 UR30, UPT, UPT, UR29, UR18, URZ              // limit = consumed + pf_window
+    UISETP.EQ.U32.AND UP2, UPT, UR18, 0x1, UPT          // XL-7: LM-only stays dormant on 48L!
+    @UP2 UMOV UR30, URZ                                 // limit = 0 on 48L; LM horizon wakes UR30!
     xl_w13_cons_wrap:
     UISETP.GE.U32.AND UP0, UPT, UR29, UR12, UPT         // O(1) consumed step wrap (0 iters 99.9%)
     @UP0 UIADD3 UR12, UPT, UPT, UR12, UR19, URZ
@@ -1344,11 +1279,16 @@ gpt2_xl_f8c12_mk(
     @UP0 UMOV UR27, 0x4bc                               // D0 stages/layer = 1212
     LDCU.64 UR32, c[0x0][0x5e0]
     USEL UR32, UR32, UR33, UP0                          // UR32 = lm_off_256_own
-    UIADD3 UR12, UPT, UPT, UR5, 0x1, URZ
-    USHF.R.U32.HI UR12, URZ, 0x1, UR12                  // UR12 = lm_tasks = (lm_tiles16 + 1) >> 1
-    USHF.L.U32 UR26, UR7, 0x1, URZ                      // UR26 = q_cnt = n_h << 1 (D0=26, D1=24)
-    UMOV UR28, 0x38                                     // D1 qkv_cnt = 56
-    @UP0 UMOV UR28, 0x3d                                // D0 qkv_cnt = 61
+    // XL-5: count batched LM tiles owned by this SM (<= 23 <= 32).
+    UMOV UR12, URZ
+    UMOV UR34, UR25
+    xl_w14_lm_cnt:
+    UISETP.LT.U32.AND UP1, UPT, UR34, UR5, UPT
+    @UP1 UIADD3 UR12, UPT, UPT, UR12, 0x1, URZ
+    @UP1 UIADD3 UR34, UPT, UPT, UR34, UR6, URZ
+    BRA.U UP1, xl_w14_lm_cnt
+    UMOV UR28, 0x38                                     // D1 qkv_cnt = 56 (ns>=2)
+    @UP0 UMOV UR28, 0x3d                                // D0 qkv_cnt = 61 (ns>=2)
     UIADD3 UR21, UPT, UPT, UR28, UR7, URZ               // UR21 = qkv_attn0_end (D0=74, D1=68)
     UMOV UR19, URZ                                      // tq_seq
     UMOV UR30, URZ                                      // step = 0
@@ -1362,6 +1302,16 @@ gpt2_xl_f8c12_mk(
     USHF.L.U32 UR55, UR55, 0x1, URZ
     LDCU.U16 UR55, c[0x3][UR55+0x08d0]                  // (cps << 8) | n_splits
     ULOP3.LUT UR55, UR55, 0xff, URZ, 0xc0, !UPT         // UR55 = n_splits (1..3)
+    // XL-1: ns==1 uses 1t Q + 2t KV @ [0x110]; ns>=2 keeps 2t Q + 3t KV @ [n_h].
+    UISETP.EQ.U32.AND UP0, UPT, UR55, 0x1, UPT
+    UISETP.EQ.U32.AND UP1, UPT, UR24, URZ, UPT
+    USHF.L.U32 UR26, UR7, 0x1, URZ                      // ns>=2 q_cnt = 2*n_h
+    UMOV UR28, 0x38
+    @UP1 UMOV UR28, 0x3d
+    UMOV UR13, UR7                                      // ns>=2 qkv_rel_base = n_h
+    @UP0 USHF.L.U32 UR26, UR7, 0x2, URZ                 // ns==1 q_cnt = 4*n_h (52/48)
+    @UP0 USHF.L.U32 UR28, UR7, 0x3, URZ                 // ns==1 qkv_cnt = 8*n_h (104/96)
+    @UP0 UMOV UR13, 0x110                               // ns==1 qkv_rel_base = 272
     UIMAD UR57, UR7, UR55, URZ                          // UR57 = attn_cnt = n_h * n_splits
     UIADD3 UR23, UPT, UPT, UR28, -UR26, URZ             // UR23 = kv_cnt = qkv_cnt - q_cnt
     UIADD3 UR22, UPT, UPT, UR6, -UR26, URZ              // die_sms - q_cnt
@@ -1373,19 +1323,19 @@ gpt2_xl_f8c12_mk(
     UIADD3 UR20, UPT, UPT, UR23, -UR22, URZ             // UR20 = kv_w1_cnt = kv_cnt - kv_w0_cnt
     UMOV UR31, URZ                                      // layer = 0
     UMOV UR58, URZ                                      // state = 0 (Wave-0 [Q, KV_w0, All-ATTN])
-    UMOV UR35, UR25                                     // lm_pair = my_rank
+    UMOV UR35, URZ                                      // lm_emitted = 0
     xl_w14_state_loop:
     UISETP.EQ.U32.AND UP0, UPT, UR58, URZ, UPT          // state 0: [Q, KV_w0, ATTN(sp=ns-1..0)]
     BRA.U !UP0, xl_w14_chk_st1
     UISETP.LT.U32.AND UP0, UPT, UR25, UR26, UPT         // my_rank < q_cnt -> Q
     BRA.U !UP0, xl_w14_st0_kv0
-    UIADD3 UR34, UPT, UPT, UR7, UR25, URZ               // rel_idx = n_h + my_rank
+    UIADD3 UR34, UPT, UPT, UR13, UR25, URZ              // rel_idx = qkv_base + my_rank
     UMOV UR58, 0x1                                      // next: Wave-1 KV_w1
     BRA.U xl_w14_emit_gemv
     xl_w14_st0_kv0:
     UISETP.LT.U32.AND UP0, UPT, UR25, UR53, UPT         // my_rank < attn_start -> KV_w0
     BRA.U !UP0, xl_w14_st0_attn
-    UIADD3 UR34, UPT, UPT, UR7, UR25, URZ               // rel_idx = n_h + my_rank
+    UIADD3 UR34, UPT, UPT, UR13, UR25, URZ              // rel_idx = qkv_base + my_rank
     UMOV UR58, 0x2                                      // next: Phase 1 (O)
     BRA.U xl_w14_emit_gemv
     xl_w14_st0_attn:
@@ -1410,7 +1360,7 @@ gpt2_xl_f8c12_mk(
     UISETP.LT.U32.AND UP0, UPT, UR25, UR20, UPT         // my_rank < kv_w1_cnt?
     BRA.U !UP0, xl_w14_st2
     UIADD3 UR34, UPT, UPT, UR53, UR25, URZ              // attn_start + my_rank
-    UIADD3 UR34, UPT, UPT, UR7, UR34, URZ               // rel_idx = n_h + attn_start + my_rank
+    UIADD3 UR34, UPT, UPT, UR13, UR34, URZ              // rel_idx = qkv_base + attn_start + my_rank
     BRA.U xl_w14_emit_gemv
     xl_w14_st2:
     UMOV UR58, 0x3                                      // next: Phase 2 (FC)
@@ -1461,22 +1411,20 @@ gpt2_xl_f8c12_mk(
     BRA.U UP0, xl_w14_state_loop
     UMOV UR58, 0x6                                      // -> state 6 (LM)
     xl_w14_chk_st6:
-    UISETP.EQ.U32.AND UP0, UPT, UR58, 0x6, UPT          // state 6: LM strided pairs
+    UISETP.EQ.U32.AND UP0, UPT, UR58, 0x6, UPT          // state 6: 1-task batched LM!
     BRA.U !UP0, xl_w14_done_step
-    UISETP.LT.U32.AND UP0, UPT, UR35, UR12, UPT         // lm_pair < lm_tasks?
+    UISETP.EQ.U32.AND UP0, UPT, UR35, URZ, UPT
+    UISETP.NE.U32.AND UP0, UPT, UR12, URZ, UP0
     BRA.U !UP0, xl_w14_emit_se
-    USHF.L.U32 UR44, UR35, 0x1, URZ                     // lm_tile = lm_pair * 2
-    UIADD3 UR45, UPT, UPT, UR44, 0x1, URZ
-    UISETP.LT.U32.AND UP0, UPT, UR45, UR5, UPT          // full 2-tile pair?
     USHF.L.U32 UR40, UR4, 0x10, URZ
     ULOP3.LUT UR40, UR40, 0x5, URZ, 0xfc, !UPT          // (n_layers << 16) | KIND_LM
-    UIADD3 UR41, UPT, UPT, UR44, 0x20000, URZ           // odd tail: 1 tile x 2 K-stages
-    @UP0 UIADD3 UR41, UPT, UPT, UR44, 0x40000, URZ      // full pair: 2 tiles x 2 K-stages = 4 stages!
+    USHF.L.U32 UR44, UR12, 0x11, URZ                    // (my_lm_cnt * 2) << 16
+    ULOP3.LUT UR41, UR25, UR44, URZ, 0xfc, !UPT         // (stages << 16) | my_rank
     USHF.L.U32 UR42, UR30, 0x10, URZ                    // (step << 16) | 0
-    UIMAD UR43, UR44, 0x96, UR32
-    UIMAD UR39, UR4, UR27, URZ                          // lm_stage_base = n_layers * stages_per_layer
-    ULEA UR39, UR44, UR39, 0x1                          // base_stage = lm_stage_base + lm_tile * 2
-    UIADD3 UR35, UPT, UPT, UR35, UR6, URZ               // lm_pair += die_sms
+    UIMAD UR43, UR25, 0x96, UR32                        // lm_off + my_rank * 150
+    UIMAD UR39, UR4, UR27, URZ
+    ULEA UR39, UR25, UR39, 0x1                          // base_stage = lm_base + my_rank * 2
+    UMOV UR35, 0x1
     BRA.U xl_w14_push_tq
     xl_w14_emit_se:
     UIADD3 UR44, UPT, UPT, UR30, 0x1, URZ
@@ -1548,6 +1496,16 @@ gpt2_xl_f8c12_mk(
     @UP4 UMOV UR29, 0x0900                              // D0 w15_chunk base in c[0x3]
     ULEA UR23, UR4, 0x1, 0x2                            // tot_ph = 4 * n_layers + 1
     UISETP.GT.U32.AND UP5, UPT, UR27, 0x1, UPT          // UP5 = (cluster_size > 1)
+    UIADD3 UR12, UPT, UPT, UR27, -0x1, URZ              // cl - 1 (1 or 3)
+    UIADD3 UR13, UPT, UPT, UR26, 0x1, URZ
+    ULOP3.LUT UR12, UR13, UR12, URZ, 0xc0, !UPT
+    USHF.L.U32 UR12, UR12, 0x18, URZ                    // UR12 = peer1 << 24 (cl=2,4)
+    UIADD3 UR13, UPT, UPT, UR26, 0x2, URZ
+    ULOP3.LUT UR13, UR13, 0x3, URZ, 0xc0, !UPT
+    USHF.L.U32 UR13, UR13, 0x18, URZ                    // UR13 = peer2 << 24 (cl=4)
+    UIADD3 UR14, UPT, UPT, UR26, 0x3, URZ
+    ULOP3.LUT UR14, UR14, 0x3, URZ, 0xc0, !UPT
+    USHF.L.U32 UR14, UR14, 0x18, URZ                    // UR14 = peer3 << 24 (cl=4)
 
     xl_w15_step_loop:
     UISETP.EQ.U32.AND UP4, UPT, UR25, URZ, UPT
@@ -1632,14 +1590,14 @@ gpt2_xl_f8c12_mk(
     @!P0 BRA.U.ANY xl_w15_wait_rfree
     BRA.U !UP4, xl_w15_pgate
     ULOP3.LUT UR38, UR38, 0x00ffffff, URZ, 0xc0, !UPT   // Rank-0 base &open_mbar
-    UMOV UR13, 0x1
-    xl_w15_open_bcast:
-    USHF.L.U32 UR12, UR13, 0x18, URZ                    // peer_rank << 24
-    UIADD3 UR12, UPT, UPT, UR38, UR12, URZ              // peer &open_mbar
-    @P4 SYNCS.ARRIVE.TRANS64.RED.A1T0 RZ, [UR12], RZ
-    UIADD3 UR13, UPT, UPT, UR13, 0x1, URZ
-    UISETP.LT.U32.AND UP4, UPT, UR13, UR27, UPT
-    BRA.U UP4, xl_w15_open_bcast
+    UIADD3 UR39, UPT, UPT, UR38, UR12, URZ
+    @P4 SYNCS.ARRIVE.TRANS64.RED.A1T0 RZ, [UR39], RZ
+    UISETP.EQ.U32.AND UP4, UPT, UR27, 0x4, UPT
+    BRA.U !UP4, xl_w15_pgate
+    UIADD3 UR39, UPT, UPT, UR38, UR13, URZ
+    @P4 SYNCS.ARRIVE.TRANS64.RED.A1T0 RZ, [UR39], RZ
+    UIADD3 UR39, UPT, UPT, UR38, UR14, URZ
+    @P4 SYNCS.ARRIVE.TRANS64.RED.A1T0 RZ, [UR39], RZ
 
     // 1. Prior-phase local act_full gate ONCE per subphase (skip ph_idx == 0).
     xl_w15_pgate:
@@ -1664,16 +1622,32 @@ gpt2_xl_f8c12_mk(
     @!P0 BRA.U.ANY xl_w15_wait_pgate
     xl_w15_skip_pgate:
 
-    // 2. Setup parallel chunk loop bounds: k_start (UR32), k_step (UR57), k_end (UR58).
-    UMOV UR32, URZ                                      // default k_start = 0 (cl==1 or cl==2 O)
-    UMOV UR57, 0x1                                      // default k_step = 1
-    UMOV UR58, 0x2                                      // default k_end = 2 (QKV/FC/LM)
-    @UP1 UMOV UR58, 0x1                                 // O: 1 chunk (cid=2)
-    @UP3 UMOV UR58, 0x4                                 // DOWN: 4 chunks (cids 5..8)
-    UISETP.NE.U32.AND UP4, UPT, UR56, 0x1, UP5          // cl>1 && !O (both cl=2 & cl=4 poll O independently!)
-    @UP4 UMOV UR32, UR26                                // Rank r polls chunks r, r+cl, ...
+    // 2. Setup parallel chunk loop bounds + cl==4 QKV/FC/LM 2-way split (keep O independent!).
+    UMOV UR32, URZ
+    UMOV UR57, 0x1
+    UMOV UR58, 0x2
+    @UP1 UMOV UR58, 0x1
+    @UP3 UMOV UR58, 0x4
+    UMOV UR15, URZ                                      // default slice_start = 0
+    UMOV UR60, URZ                                      // default not cl4_split
+    UISETP.NE.U32.AND UP4, UPT, UR56, 0x1, UP5
+    @UP4 UMOV UR32, UR26
     @UP4 UMOV UR57, UR27
-    UISETP.GE.U32.AND UP6, UPT, UR32, UR58, UPT         // Extra ranks (e.g. R2/R3 on QKV/FC/LM, R1..3 on cl4 O)
+    UISETP.EQ.U32.AND UP4, UPT, UR27, 0x4, !UP3         // cl==4 && !DOWN
+    UPLOP3.LUT UP4, UPT, UP4, !UP1, UPT, 0xc0, 0x0      // && !O (QKV/FC/LM only!)
+    BRA.U !UP4, xl_w15_cl_bounds_ok
+    UISETP.EQ.U32.AND UP6, UPT, UR26, 0x2, UPT          // Rank 2 runs ln_part -> skip chunks!
+    BRA.U UP6, xl_w15_after_chunks
+    UISETP.EQ.U32.AND UP6, UPT, UR26, 0x3, UPT          // Rank 3: 2nd half of cid 0/3/lm0!
+    @UP6 UMOV UR32, UR24                                // k=side -> cid = k^side = 0!
+    @UP6 UMOV UR15, 0x34                                // slice_start = 52 u128s
+    @UP6 UMOV UR60, 0x1                                 // cl4_hi (slice 52..count)
+    @!UP6 UMOV UR32, UR26                               // Rank 0/1: k = rank (cid=rank^side)
+    UISETP.EQ.U32.AND UP6, UPT, UR26, UR24, !UP6        // Rank == side -> 1st half of cid 0/3/lm0!
+    @UP6 UMOV UR60, 0x2                                 // cl4_lo (slice 0..52)
+    UMOV UR57, 0x4
+    xl_w15_cl_bounds_ok:
+    UISETP.GE.U32.AND UP6, UPT, UR32, UR58, UPT
     BRA.U UP6, xl_w15_after_chunks
 
     xl_w15_chunk_loop:
@@ -1727,38 +1701,42 @@ gpt2_xl_f8c12_mk(
     ULEA UR41, UR37, UR41, 0x3                          // local &act_lm_full[b_lm][cid]
 
     xl_w15_cfg_done:
-    // 4. Single-pass 4-wide W0..W3-pinned LDG.E.128 sentinel poll + STS.128 + local act_full + STAS.128!
-    // cl>1 O skips peer STAS.128 (all ranks poll cid=2 independently); QKV/FC/DOWN/LM broadcast!
-    UPLOP3.LUT UP6, UPT, UP5, UP1, UPT, 0x30, 0x0       // cl > 1 && !is_O
+    // 4. Compute slice_cnt (UR61) & slice_end (UR62); unrolled peer tx RED + poll + STS + STAS!
+    // UR60: 0=full(cl1/2/O/DOWN/cid1), 1=cl4_hi(52..cnt), 2=cl4_lo(0..52).
+    UISETP.EQ.U32.AND UP4, UPT, UR60, URZ, UPT
+    @UP4 UMOV UR61, UR46
+    @!UP4 UIADD3 UR61, UPT, UPT, UR46, -UR15, URZ           // cnt - slice_start
+    UISETP.EQ.U32.AND UP6, UPT, UR60, 0x2, UPT
+    @UP6 UMOV UR61, 0x34                                    // 52 u128s (first half)
+    UIADD3 UR62, UPT, UPT, UR15, UR61, URZ                  // UR62 = slice_end = slice_start + slice_cnt
+    UPLOP3.LUT UP6, UPT, UP5, UP1, UPT, 0x30, 0x0           // cl > 1 && !is_O (broadcast QKV/FC/DOWN/LM!)
     BRA.U !UP6, xl_w15_cl1_no_tx
-    USHF.L.U32 UR38, UR46, 0x4, URZ                     // tx_bytes = count_u128 << 4
-    ULOP3.LUT UR12, UR41, 0x00ffffff, URZ, 0xc0, !UPT   // Rank-0 base &act_full
+    USHF.L.U32 UR38, UR61, 0x4, URZ                         // tx_bytes = slice_cnt << 4
+    ULOP3.LUT UR63, UR41, 0x00ffffff, URZ, 0xc0, !UPT       // Rank-0 base &act_full
     MOV R25, UR38
-    xl_w15_tx_all:
-    UMOV UR13, URZ
-    xl_w15_tx_bcast:
-    UISETP.EQ.U32.AND UP4, UPT, UR13, UR26, UPT         // skip self
-    BRA.U UP4, xl_w15_tx_next
-    USHF.L.U32 UR39, UR13, 0x18, URZ
-    UIADD3 UR39, UPT, UPT, UR12, UR39, URZ              // peer &act_full
+    UIADD3 UR39, UPT, UPT, UR63, UR12, URZ
     MOV R41, UR39
     @P4 SYNCS.ARRIVE.TRANS64.RED RZ, [R41+URZ], R25
-    xl_w15_tx_next:
-    UIADD3 UR13, UPT, UPT, UR13, 0x1, URZ
-    UISETP.LT.U32.AND UP4, UPT, UR13, UR27, UPT
-    BRA.U UP4, xl_w15_tx_bcast
+    UISETP.EQ.U32.AND UP4, UPT, UR27, 0x4, UPT
+    BRA.U !UP4, xl_w15_cl1_no_tx
+    UIADD3 UR39, UPT, UPT, UR63, UR13, URZ
+    MOV R41, UR39
+    @P4 SYNCS.ARRIVE.TRANS64.RED RZ, [R41+URZ], R25
+    UIADD3 UR39, UPT, UPT, UR63, UR14, URZ
+    MOV R41, UR39
+    @P4 SYNCS.ARRIVE.TRANS64.RED RZ, [R41+URZ], R25
     xl_w15_cl1_no_tx:
-    MOV R26, R17                                        // lane_k = lane
+    IADD3 R26, R17, UR15, RZ                                // lane_k = slice_start + lane
     SHF.L.U32 R22, R26, 0x4, RZ
-    IADD3 R24, R22, UR47, RZ                            // R24 = src_off + lane*16
-    IADD3 R27, R22, UR40, RZ                            // R27 = local smem_dst
+    IADD3 R24, R22, UR47, RZ                                // R24 = src_off + lane_k * 16 (also head-word backoff!)
+    IADD3 R27, R22, UR40, RZ                                // R27 = local smem_dst
     IADD3 R28, R26, 0x20, RZ
     IADD3 R29, R26, 0x40, RZ
     IADD3 R30, R26, 0x60, RZ
-    ISETP.LT.U32.AND P0, PT, R26, UR46, PT
-    ISETP.LT.U32.AND P1, PT, R28, UR46, PT
-    ISETP.LT.U32.AND P2, PT, R29, UR46, PT
-    ISETP.LT.U32.AND P3, PT, R30, UR46, PT
+    ISETP.LT.U32.AND P0, PT, R26, UR62, PT
+    ISETP.LT.U32.AND P1, PT, R28, UR62, PT
+    ISETP.LT.U32.AND P2, PT, R29, UR62, PT
+    ISETP.LT.U32.AND P3, PT, R30, UR62, PT
     xl_w15_poll_4vec:
     @P0 LDG.E.128.STRONG.GPU R48, [R24.U32+UR10] {S4 W0 R- B0,1,2,3,4,5}
     @P1 LDG.E.128.STRONG.GPU R52, [R24.U32+UR10+0x200] {S4 W1 R- B-}
@@ -1782,40 +1760,47 @@ gpt2_xl_f8c12_mk(
     IADD3 R28, R26, 0x20, RZ
     IADD3 R29, R26, 0x40, RZ
     IADD3 R30, R26, 0x60, RZ
-    ISETP.LT.U32.AND P0, PT, R26, UR46, PT
-    ISETP.LT.U32.AND P1, PT, R28, UR46, PT
-    ISETP.LT.U32.AND P2, PT, R29, UR46, PT
-    ISETP.LT.U32.AND P3, PT, R30, UR46, PT
+    ISETP.LT.U32.AND P0, PT, R26, UR62, PT
+    ISETP.LT.U32.AND P1, PT, R28, UR62, PT
+    ISETP.LT.U32.AND P2, PT, R29, UR62, PT
+    ISETP.LT.U32.AND P3, PT, R30, UR62, PT
     @P0 STS.128 [R27], R48
     @P1 STS.128 [R27+0x200], R52
     @P2 STS.128 [R27+0x400], R56
     @P3 STS.128 [R27+0x600], R60
     FENCE.VIEW.ASYNC.S
-    @P4 SYNCS.ARRIVE.TRANS64.A1T0 RZ, [UR41], RZ        // Wake local W12 BEFORE peer STAS.128!
+    @P4 SYNCS.ARRIVE.TRANS64.A1T0 RZ, [UR41], RZ            // Wake local W12 BEFORE peer STAS.128!
     BRA.U !UP6, xl_w15_skip_stas
-    LOP3.LUT R42, R27, 0x00ffffff, RZ, 0xc0, !PT        // Rank-0 base smem_dst
-    ULOP3.LUT UR12, UR41, 0x00ffffff, URZ, 0xc0, !UPT   // Rank-0 base &act_full (keep R41 valid!)
-    xl_w15_stas_all:
-    UMOV UR13, URZ
-    xl_w15_stas_bcast:
-    UISETP.EQ.U32.AND UP4, UPT, UR13, UR26, UPT         // skip self
-    BRA.U UP4, xl_w15_stas_next
-    USHF.L.U32 UR39, UR13, 0x18, URZ
-    MOV R40, UR39
-    IADD3 R40, R42, R40, RZ                             // peer smem_dst
-    UIADD3 UR39, UPT, UPT, UR12, UR39, URZ
-    MOV R41, UR39                                       // peer &act_full
+    LOP3.LUT R42, R27, 0x00ffffff, RZ, 0xc0, !PT            // Rank-0 base smem_dst
+    UIADD3 UR39, UPT, UPT, UR63, UR12, URZ
+    MOV R41, UR39                                           // peer1 &act_full (MUST match R40 rank!)
+    MOV R40, UR12
+    IADD3 R40, R42, R40, RZ
     @P0 STAS.128 [R40.64], R48
     @P1 STAS.128 [R40.64+0x200], R52
     @P2 STAS.128 [R40.64+0x400], R56
     @P3 STAS.128 [R40.64+0x600], R60
-    xl_w15_stas_next:
-    UIADD3 UR13, UPT, UPT, UR13, 0x1, URZ
-    UISETP.LT.U32.AND UP4, UPT, UR13, UR27, UPT
-    BRA.U UP4, xl_w15_stas_bcast
+    UISETP.EQ.U32.AND UP4, UPT, UR27, 0x4, UPT
+    BRA.U !UP4, xl_w15_skip_stas
+    UIADD3 UR39, UPT, UPT, UR63, UR13, URZ
+    MOV R41, UR39                                           // peer2 &act_full
+    MOV R40, UR13
+    IADD3 R40, R42, R40, RZ
+    @P0 STAS.128 [R40.64], R48
+    @P1 STAS.128 [R40.64+0x200], R52
+    @P2 STAS.128 [R40.64+0x400], R56
+    @P3 STAS.128 [R40.64+0x600], R60
+    UIADD3 UR39, UPT, UPT, UR63, UR14, URZ
+    MOV R41, UR39                                           // peer3 &act_full
+    MOV R40, UR14
+    IADD3 R40, R42, R40, RZ
+    @P0 STAS.128 [R40.64], R48
+    @P1 STAS.128 [R40.64+0x200], R52
+    @P2 STAS.128 [R40.64+0x400], R56
+    @P3 STAS.128 [R40.64+0x600], R60
     xl_w15_skip_stas:
-    UIADD3 UR32, UPT, UPT, UR32, UR57, URZ              // k += k_step
-    UISETP.LT.U32.AND UP6, UPT, UR32, UR58, UPT         // k < k_end?
+    UIADD3 UR32, UPT, UPT, UR32, UR57, URZ
+    UISETP.LT.U32.AND UP6, UPT, UR32, UR58, UPT
     BRA.U UP6, xl_w15_chunk_loop
     xl_w15_after_chunks:
 
@@ -1938,22 +1923,26 @@ gpt2_xl_f8c12_mk(
     ULOP3.LUT UR36, UR36, 0x00ffffff, URZ, 0xc0, !UPT   // Rank-0 base &ln_st_smem[slot_idx]
     ULOP3.LUT UR37, UR37, 0x00ffffff, URZ, 0xc0, !UPT   // Rank-0 base &ln_st_ready[slot_idx]
     MOV R29, 0x8                                        // expect_tx = 8 B ({s, neg_t})
-    xl_w15_ln_all:
-    UMOV UR13, URZ
-    xl_w15_ln_bcast:
-    UISETP.EQ.U32.AND UP4, UPT, UR13, UR26, UPT         // skip self
-    BRA.U UP4, xl_w15_ln_next
-    USHF.L.U32 UR39, UR13, 0x18, URZ
-    UIADD3 UR12, UPT, UPT, UR36, UR39, URZ
-    MOV R80, UR12                                       // peer &ln_st_smem[slot_idx]
-    UIADD3 UR12, UPT, UPT, UR37, UR39, URZ
-    MOV R81, UR12                                       // peer &ln_st_ready[slot_idx]
+    UIADD3 UR39, UPT, UPT, UR36, UR12, URZ
+    MOV R80, UR39
+    UIADD3 UR39, UPT, UPT, UR37, UR12, URZ
+    MOV R81, UR39
     @P4 SYNCS.ARRIVE.TRANS64.RED RZ, [R81+URZ], R29
-    @P4 STAS.64 [R80.64], R46                           // send {s, neg_t} directly to peer rank!
-    xl_w15_ln_next:
-    UIADD3 UR13, UPT, UPT, UR13, 0x1, URZ
-    UISETP.LT.U32.AND UP4, UPT, UR13, UR27, UPT
-    BRA.U UP4, xl_w15_ln_bcast
+    @P4 STAS.64 [R80.64], R46
+    UISETP.EQ.U32.AND UP4, UPT, UR27, 0x4, UPT
+    BRA.U !UP4, xl_w15_after_ln_st
+    UIADD3 UR39, UPT, UPT, UR36, UR13, URZ
+    MOV R80, UR39
+    UIADD3 UR39, UPT, UPT, UR37, UR13, URZ
+    MOV R81, UR39
+    @P4 SYNCS.ARRIVE.TRANS64.RED RZ, [R81+URZ], R29
+    @P4 STAS.64 [R80.64], R46
+    UIADD3 UR39, UPT, UPT, UR36, UR14, URZ
+    MOV R80, UR39
+    UIADD3 UR39, UPT, UPT, UR37, UR14, URZ
+    MOV R81, UR39
+    @P4 SYNCS.ARRIVE.TRANS64.RED RZ, [R81+URZ], R29
+    @P4 STAS.64 [R80.64], R46
 
     xl_w15_after_ln_st:
     // [PROF] rank==0 && step==1: stamp t_copy[ph_idx] at rw_own + 0x904 + ph_idx * 8
@@ -2202,8 +2191,10 @@ gpt2_xl_f8c12_mk(
     xl_w811_sub_next:
     UIADD3 UR58, UPT, UPT, UR58, -0x1, URZ
     UISETP.NE.U32.AND UP6, UPT, UR58, URZ, UPT          // preserve UP0/UP2/UP3/UP4/UP5!
-    @UP6 UIADD3 UR33, UPT, UPT, UR33, 0x10, URZ         // next 16-row tile in pair (O/LM)
-    @UP6 UIADD3 UR49, UPT, UPT, UR49, 0x1, URZ          // advance tile_idx for O_local / ln_part!
+    @UP5 UMOV UR34, UR6                                 // XL-5: batched LM stride = die_sms
+    @!UP5 UMOV UR34, 0x1
+    @UP6 UIMAD UR33, UR34, 0x10, UR33                   // next 16-row tile (O:+16, LM:+S*16)
+    @UP6 UIADD3 UR49, UPT, UPT, UR49, UR34, URZ         // advance tile_idx
     BRA.U UP6, xl_w811_drain_tmem
     BRA.U xl_tq_dequeue
 
@@ -3268,7 +3259,7 @@ gpt2_xl_f8c12_mk(
     ULEA UR36, UR18, UR37, 0x3                          // + q * 8
     UIADD3 UR36, UPT, UPT, UR16, UR36, URZ
     @P4 STS.64 [UR36+0x680], R36                        // Tile 0 {s1,s2}
-    @P4 STS.64 [UR36+0x6a0], R68                        // Tile 1 {s1,s2}
+    @P4 STS.64 [UR36+0x6a0], R68 {S- R5}                // Tile 1 {s1,s2} (R5 drained by gamma B5)
     @P4 SYNCS.ARRIVE.TRANS64.A1T0 RZ, [UR16+0x118], RZ  // w811_bar (mbar[35])
     MOV R25, UR30
     xl_o1h_wait_bar:
@@ -3334,6 +3325,173 @@ gpt2_xl_f8c12_mk(
     xl_o1h_1t_retire_t1:
     IADD3 R52, R76, R78, RZ                             // retire static CFG WAW on R76/R78 (B4 already drained!)
     BRA.U xl_o1h_after_t1_hs
+
+    // =================================================================================================================
+    // TEARDOWN: CTA Sync, TMEM Dealloc, Optional Cluster Barrier, Cooperative ActSet[last] Reset & Scalar Reset
+    // =================================================================================================================
+    xl_teardown:
+    BAR.SYNC 0x0
+    UISETP.EQ.U32.AND UP0, UPT, UR17, 0xc, UPT
+    UMOV UR21, 0xffff0000
+    LDC.64 R20, c[0x3][0x858]
+    ISETP.EQ.U32.AND P0, PT, R16, 0x180, PT
+    @UP0 UTCATOMSWS.AND URZ, UR21
+    @P0 ATOMS.AND RZ, [UR16-0x3ac], R20
+    @P0 ATOMS.AND RZ, [UR16-0x3a8], R21
+    BAR.SYNC 0x0
+    S2UR UR20, SR_CgaSize
+    UIMAD UR20, UR20, -0xa0, URZ
+    LDCU UR21, c[0x0][UR20+0x2cc]                       // actual cluster_size (1, 2, or 4)
+    UISETP.GT.U32.AND UP0, UPT, UR21, 0x1, UPT
+    @UP0 UCGABAR_ARV
+    @UP0 UCGABAR_WAIT
+    CCTL.IVALL
+    ISETP.EQ.U32.AND P5, PT, R16, RZ, PT
+    MOV R22, 0x1
+    @P5 ATOMG.E.ADD.STRONG.GPU PT, RZ, [RZ.U32+UR10+0x180], R22
+    xl_td_wait1:
+    @P5 LDG.E.STRONG.GPU R26, [RZ.U32+UR10+0x180]
+    ISETP.LT.U32.AND P0, PT, R26, UR6, P5
+    @P0 BRA.U.ANY xl_td_wait1
+    BAR.SYNC 0x0
+    LDS R25, [UR16+0xa74]
+    ULOP3.LUT UR20, URZ, 0x1, UR0, 0x44, !UPT
+    UIMAD UR20, UR20, 0x2e0000, URZ
+    UIADD3 UR20, UPT, UPT, UR20, 0x1000, URZ
+    SHF.L.U32 R25, R25, 0x9, RZ                         // avoid MIXED LEA_0211 (XID 13 fix!)
+    IADD3 R25, R25, R16, RZ
+    USHF.L.U32 UR29, UR6, 0x9, URZ
+    LDCU.64 UR42, c[0x3][0x848]                         // keep_pol = L2::evict_last (all 16 warps!)
+    xl_td_zero_last:
+    ISETP.LT.U32.AND P0, PT, R25, 0x2e000, PT
+    SHF.L.U32 R28, R25, 0x4, RZ
+    IADD3 R28, R28, UR20, RZ
+    IADD3 R25, R25, UR29, RZ
+    IADD3 R28, P1, PT, R28, UR10, RZ
+    IADD3.X R29, PT, PT, RZ, UR11, RZ, P1, !PT
+    @P0 STG.E.128.STRONG.GPU desc[UR42][R28.64], RZ
+    @P0 BRA.U.ANY xl_td_zero_last
+    FENCE.VIEW.ASYNC.G
+    BAR.SYNC 0x0
+    @P5 ATOMG.E.ADD.STRONG.GPU PT, R23, [RZ.U32+UR10+0x1c0], R22
+    @P5 STS [UR16+0xa54], R23
+    BAR.SYNC 0x0
+    LDS R24, [UR16+0xa54]
+    IADD3 R24, R24, 0x1, RZ
+    ISETP.NE.U32.AND P0, PT, R24, UR6, PT
+    @P0 EXIT
+    @P5 LDG.E R24, [RZ.U32+UR10]
+    @P5 STG.E [RZ.U32+UR10+0xf90], R24
+    @P5 LDG.E R24, [RZ.U32+UR10+0x80]
+    @P5 STG.E [RZ.U32+UR10+0xf94], R24
+    ISETP.LT.U32.AND P0, PT, R16, 0x88, PT
+    SHF.L.U32 R26, R16, 0x4, RZ
+    @P0 STG.E.128.STRONG.GPU [R26.U32+UR10], RZ
+    FENCE.VIEW.ASYNC.G
+    EXIT;
+
+    // =================================================================================================================
+    // COLD SECTIONS (relocated after EXIT so hot layer loops stay compact in I-cache!)
+    // =================================================================================================================
+    // ---- W0..7 Cold Direct-TMEM Lossless Escape Patcher (cnt==1 fast exit + >32 outer batch loop) ----
+    xl_w07_patch_escapes_cold:
+    FENCE.VIEW.ASYNC.T {S2 W5 R- B-}                    // Fence STTM #0/#1/#2 in parallel with decode below!
+    UISETP.GT.U32.AND UP0, UPT, UR36, 0x1, UPT          // cnt >= 2 -> single-fence batch (skip e=0 FENCE!)
+    UMOV UR37, URZ
+    BRA.U UP0, xl_w07_esc_batch_setup
+    @P4 R2UR UR38, R24 {S13 Y W- R- B1}                 // e==0: broadcast lane 0 esc[0] (wait ONLY B1!)
+    ULOP3.LUT UP0, URZ, UR38, 0x1, URZ, 0xc0, !UPT      // UP0 = is_hi16 = k12 & 1
+    USHF.R.U32.HI UR40, URZ, 0x4, UR38                  // rec >> 4
+    ULOP3.LUT UR40, UR40, 0x3c, URZ, 0xc0, !UPT         // ((k12 >> 6) << 2)
+    USHF.R.U32.HI UR41, URZ, 0x1, UR38                  // rec >> 1
+    ULOP3.LUT UR33, UR41, 0x3, URZ, 0xc0, !UPT          // (k12 >> 1) & 3
+    ULOP3.LUT UR40, UR40, UR33, URZ, 0xfc, !UPT         // tmem_col = ((k12>>4)&0x3C) | ((k12>>1)&3) in 0..55
+    UIADD3 UR40, UPT, UPT, UR40, UR54, URZ              // UR40 = a_slot + tmem_col
+    ULOP3.LUT UR41, UR41, 0x1c, URZ, 0xc0, !UPT         // ((k12 >> 3) & 7) << 2 = j << 2
+    USHF.R.U32.HI UR33, URZ, 0xc, UR38                  // rec >> 12
+    ULOP3.LUT UR33, UR33, 0x3, URZ, 0xc0, !UPT          // r4 = (rec >> 12) & 3
+    ULOP3.LUT UR41, UR41, UR33, URZ, 0xfc, !UPT         // target_lane = (j << 2) | r4 in 0..31
+    ISETP.EQ.U32.AND P0, PT, R17, UR41, PT              // P0 = (lane == target_lane)
+    USHF.R.U32.HI UR33, URZ, 0x10, UR38                 // true_u16 = rec >> 16
+    MOV R116, UR33
+    UMOV UR33, 0x3254                                   // PRMT selector: lo16
+    @UP0 UMOV UR33, 0x5410                              // PRMT selector: hi16
+    LDTM R115, tmem[UR40] {S1 W2 R- B5}                 // Wait ONLY B5 (FENCE); write W2
+    UISETP.EQ.U32.AND UP0, UPT, UR36, 0x1, UPT          // cnt == 1 fast exit?
+    @P0 PRMT R115, R115, UR33, R116 {S5 W- R- B2}       // Wait B2 (LDTM)
+    STTM tmem[UR40], R115 {S2 W- R2 B-}                 // Read-track R2 (S2 satisfies S7 before B2)
+    FENCE.VIEW.ASYNC.T {S3 W5 R- B2}                    // Fence STTM on W5 & drain SB2!
+    BRA.U UP0, xl_w07_signal_af
+    UMOV UR37, 0x1                                      // e_in_batch = 1 (e==0 already patched & fenced!)
+    xl_w07_esc_batch_setup:
+    // Parallel 32-lane pre-decode of R24 (preserve R112 = hb4 across multi-iter tasks!).
+    SHF.R.U32.HI R117, RZ, 0x4, R24.reuse {S2 W- R- B1} // R24 >> 4
+    SHF.R.U32.HI R113, RZ, 0x1, R24.reuse               // R24 >> 1
+    SHF.R.U32.HI R114, RZ, 0x6, R24.reuse               // (r4 << 12) >> 6 = r4 << 6 (bits [7:6])
+    SHF.L.U32    R115, R24.reuse, 0xb, RZ               // is_hi16 << 11 (bit [11])
+    LOP3.LUT     R117, R117, 0x3c, RZ, 0xc0, !PT        // (k12 >> 4) & 0x3C
+    LOP3.LUT     R116, R113.reuse, 0x3, RZ, 0xc0, !PT   // (k12 >> 1) & 3
+    LOP3.LUT     R113, R113, 0x1c, RZ, 0xc0, !PT        // j << 2 = (k12 >> 1) & 0x1C
+    LOP3.LUT     R114, R114, 0xc0, RZ, 0xc0, !PT        // r4 << 6
+    LOP3.LUT     R115, R115, 0x800, RZ, 0xc0, !PT       // is_hi16 << 11
+    LOP3.LUT     R117, R117, R116, R115, 0xfe, !PT      // (is_hi16 << 11) | tmem_col
+    SHF.L.U32    R113, R113, 0x6, RZ                    // j << 8 (bits [10:8])
+    LOP3.LUT     R24,  R24, 0xffff0000, RZ, 0xc0, !PT   // keep true_u16 in [31:16]
+    LOP3.LUT     R113, R113, R114, R117, 0xfe, !PT      // (is_hi16<<11) | (target_lane<<6) | tmem_col
+    LOP3.LUT     R24,  R24, R113, RZ, 0xfc, !PT         // R24 = packed escape record!
+    UIADD3 UR53, UPT, UPT, UR36, URZ, URZ               // batch_cnt = rem_cnt
+    UISETP.GT.U32.AND UP0, UPT, UR53, 0x20, UPT
+    @UP0 UMOV UR53, 0x20                                // Clamp batch_cnt = min(rem_cnt, 32)
+    UMOV UR48, URZ                                      // dirty_col_lo = 0 (prior FENCE cleaned all cols!)
+    UMOV UR49, URZ                                      // dirty_col_hi = 0
+    MOV R113, UR37                                      // Prime first escape of batch into UR38
+    SHFL.IDX PT, R114, R24, R113, 0x1f {S2 W1 R- B-}
+    R2UR UR38, R114 {S13 Y W- R- B1}
+
+    xl_w07_esc_inner_loop:
+    // Decode packed UR38 in 6 uniform insns + overlap next SHFL/R2UR inside LDTM shadow (0 inner FENCE on 98%!).
+    UIADD3 UR37, UPT, UPT, UR37, 0x1, URZ               // next_e = e + 1
+    UISETP.LT.U32.AND UP5, UPT, UR37, UR53, UPT         // UP5 = has_next
+    ULOP3.LUT UR40, UR38, 0x3f, URZ, 0xc0, !UPT         // col = UR38 & 0x3F (0..55)
+    USHF.R.U32.HI UR41, URZ, 0x6, UR38
+    ULOP3.LUT UR41, UR41, 0x1f, URZ, 0xc0, !UPT         // target_lane = (UR38 >> 6) & 0x1F
+    ULOP3.LUT UP0, URZ, UR38, 0x800, URZ, 0xc0, !UPT    // UP0 = is_hi16
+    USHF.R.U32.HI UR33, URZ, 0x10, UR38                 // true_u16 = UR38 >> 16
+    MOV R113, UR37                                      // next_e -> R113 (safe mod-32 for SHFL)
+    UISETP.GE.U32.AND UP1, UPT, UR40, 0x20, UPT         // col >= 32?
+    UBMSK.W UR39, UR40, 0x1                             // bit = 1 << (col & 31) (wrap for col >= 32!)
+    USEL UR50, UR49, UR48, UP1                          // dirty word for col
+    ULOP3.LUT UP6, URZ, UR50, UR39, URZ, 0xc0, !UPT     // UP6 = same-col repeat in this batch?
+    UIADD3 UR40, UPT, UPT, UR40, UR54, URZ              // UR40 = a_slot + col
+    ISETP.EQ.U32.AND P0, PT, R17, UR41, PT              // P0 = (lane == target_lane)
+    MOV R116, UR33                                      // true_u16
+    UMOV UR33, 0x3254
+    @UP0 UMOV UR33, 0x5410
+    SHFL.IDX PT, R114, R24, R113, 0x1f {S2 W1 R- B-}    // Launch next escape SHFL BEFORE LDTM!
+    BRA.U !UP6, xl_w07_esc_no_fence                     // 98% distinct col -> SKIP FENCE!
+    FENCE.VIEW.ASYNC.T {S2 W5 R- B-}                    // 2% same-col repeat -> fence prior STTMs & clear mask
+    UMOV UR48, URZ
+    UMOV UR49, URZ
+    xl_w07_esc_no_fence:
+    LDTM R115, tmem[UR40] {S1 W2 R- B2,5}               // Wait B2 (prev STTM R115 read) & B5 (FENCE); write W2
+    @!UP1 ULOP3.LUT UR48, UR48, UR39, URZ, 0xfc, !UPT   // Mark col dirty in UR48:UR49 (hidden in LDTM!)
+    @UP1  ULOP3.LUT UR49, UR49, UR39, URZ, 0xfc, !UPT
+    R2UR UR38, R114 {S2 W- R- B1}                       // Receive next escape (hidden in LDTM; drains W1!)
+    @P0 PRMT R115, R115, UR33, R116 {S5 W- R- B2}       // Wait B2 (LDTM) & patch target lane
+    STTM tmem[UR40], R115 {S1 W- R2 B-}                 // Async TMEM store (read-track R2; no inner FENCE!)
+    BRA.U UP5, xl_w07_esc_inner_loop
+    FENCE.VIEW.ASYNC.T {S2 W5 R- B2}                    // Single FENCE & drain SB2 for escape batch!
+    UISETP.LE.U32.AND UP0, UPT, UR36, 0x20, UPT
+    BRA.U UP0, xl_w07_signal_af
+    UIADD3 UR36, UPT, UPT, UR36, -0x20, URZ             // rem_cnt -= 32
+    UIADD3 UR35, UPT, UPT, UR35, 0x20, URZ              // warp_esc_off += 32
+    IADD3 R25, R17.reuse, UR35, RZ
+    ISETP.LT.U32.AND P0, PT, R17, UR36, PT
+    IMAD.WIDE.U32 R26, R25, 0x4, R118
+    @P0 LDG.E R24, desc[UR42][R26.64] {S1 W1 R- B-}     // Next batch (W1, NEVER W4!)
+    UMOV UR37, URZ
+    BRA.U xl_w07_esc_batch_setup
+
 
     // ---- Amortized Previous-Step ActSet Zeroing (overlapped with KIND_LM weight streaming!) ----
     xl_w811_zero_prev_actset:
@@ -3850,68 +4008,5 @@ gpt2_xl_f8c12_mk(
     @P4 STG.E.STRONG.GPU [RZ.U32+UR10+0x100], R35
     BRA.U xl_teardown
 
-    // =================================================================================================================
-    // TEARDOWN: CTA Sync, TMEM Dealloc, Optional Cluster Barrier, Cooperative ActSet[last] Reset & Scalar Reset
-    // =================================================================================================================
-    xl_teardown:
-    BAR.SYNC 0x0
-    UISETP.EQ.U32.AND UP0, UPT, UR17, 0xc, UPT
-    UMOV UR21, 0xffff0000
-    LDC.64 R20, c[0x3][0x858]
-    ISETP.EQ.U32.AND P0, PT, R16, 0x180, PT
-    @UP0 UTCATOMSWS.AND URZ, UR21
-    @P0 ATOMS.AND RZ, [UR16-0x3ac], R20
-    @P0 ATOMS.AND RZ, [UR16-0x3a8], R21
-    BAR.SYNC 0x0
-    S2UR UR20, SR_CgaSize
-    UIMAD UR20, UR20, -0xa0, URZ
-    LDCU UR21, c[0x0][UR20+0x2cc]                       // actual cluster_size (1, 2, or 4)
-    UISETP.GT.U32.AND UP0, UPT, UR21, 0x1, UPT
-    @UP0 UCGABAR_ARV
-    @UP0 UCGABAR_WAIT
-    CCTL.IVALL
-    ISETP.EQ.U32.AND P5, PT, R16, RZ, PT
-    MOV R22, 0x1
-    @P5 ATOMG.E.ADD.STRONG.GPU PT, RZ, [RZ.U32+UR10+0x180], R22
-    xl_td_wait1:
-    @P5 LDG.E.STRONG.GPU R26, [RZ.U32+UR10+0x180]
-    ISETP.LT.U32.AND P0, PT, R26, UR6, P5
-    @P0 BRA.U.ANY xl_td_wait1
-    BAR.SYNC 0x0
-    LDS R25, [UR16+0xa74]
-    ULOP3.LUT UR20, URZ, 0x1, UR0, 0x44, !UPT
-    UIMAD UR20, UR20, 0x2e0000, URZ
-    UIADD3 UR20, UPT, UPT, UR20, 0x1000, URZ
-    SHF.L.U32 R25, R25, 0x9, RZ                         // avoid MIXED LEA_0211 (XID 13 fix!)
-    IADD3 R25, R25, R16, RZ
-    USHF.L.U32 UR29, UR6, 0x9, URZ
-    LDCU.64 UR42, c[0x3][0x848]                         // keep_pol = L2::evict_last (all 16 warps!)
-    xl_td_zero_last:
-    ISETP.LT.U32.AND P0, PT, R25, 0x2e000, PT
-    SHF.L.U32 R28, R25, 0x4, RZ
-    IADD3 R28, R28, UR20, RZ
-    IADD3 R25, R25, UR29, RZ
-    IADD3 R28, P1, PT, R28, UR10, RZ
-    IADD3.X R29, PT, PT, RZ, UR11, RZ, P1, !PT
-    @P0 STG.E.128.STRONG.GPU desc[UR42][R28.64], RZ
-    @P0 BRA.U.ANY xl_td_zero_last
-    FENCE.VIEW.ASYNC.G
-    BAR.SYNC 0x0
-    @P5 ATOMG.E.ADD.STRONG.GPU PT, R23, [RZ.U32+UR10+0x1c0], R22
-    @P5 STS [UR16+0xa54], R23
-    BAR.SYNC 0x0
-    LDS R24, [UR16+0xa54]
-    IADD3 R24, R24, 0x1, RZ
-    ISETP.NE.U32.AND P0, PT, R24, UR6, PT
-    @P0 EXIT
-    @P5 LDG.E R24, [RZ.U32+UR10]
-    @P5 STG.E [RZ.U32+UR10+0xf90], R24
-    @P5 LDG.E R24, [RZ.U32+UR10+0x80]
-    @P5 STG.E [RZ.U32+UR10+0xf94], R24
-    ISETP.LT.U32.AND P0, PT, R16, 0x88, PT
-    SHF.L.U32 R26, R16, 0x4, RZ
-    @P0 STG.E.128.STRONG.GPU [R26.U32+UR10], RZ
-    FENCE.VIEW.ASYNC.G
-    EXIT;
   }
 }

@@ -1,4 +1,4 @@
-"""CUDA Driver API runtime for the 4 GPT-2 pure-SASS B200 decode megakernels.
+"""CUDA Driver API runtime for the 5 GPT-2 pure-SASS B200 decode megakernels.
 
 Reuses `DieBuffer`, `encode_tma_2d`, and `detect_b200_topology` from `runtime.py`, and adds
 optional CUDA 13.4+ persisting-L2 window setup for GPT-2 124M zero-DRAM residency.
@@ -52,7 +52,12 @@ CU_ACCESS_PROPERTY_NORMAL = 0
 CU_ACCESS_PROPERTY_STREAMING = 1
 CU_ACCESS_PROPERTY_PERSISTING = 2
 
-S124M_SMEM_BYTES = 0x38000   # 229,376 B (224 KiB <= 232,448 B opt-in; includes 192 KiB smem_pin[0..7])
+S124M_SMEM_BYTES_BY_ENGINE = {
+    "bf16": 0x38000,   # 229,376 B (224 KiB <= 232,448 B opt-in; 8 x 24 KiB BF16 smem_pin)
+    "lm_f8": 0x38000,  # 229,376 B (224 KiB <= 232,448 B opt-in; 8 x 24 KiB BF16 smem_pin)
+    "f8c12": 0x38B00,  # 232,192 B (<= 232,448 B opt-in; 11 x 18 KiB F8C12 smem_pin + cl=2)
+}
+S124M_SMEM_BYTES = 0x38000
 S124M_ACT_HEADER_BYTES = 0x1000
 S124M_ACT_SET_STRIDE = 0x30000
 S124M_KV_OFFSET = 0x61000
@@ -278,7 +283,7 @@ class GPT2XLRunner:
         self.vocab_pad = int(self.meta["vocab_pad"])
         self.lm_tiles16 = int(self.meta["lm_tiles16_per_die"])
         self.max_ctx = int(max_ctx)
-        self.pf_window_units = int(pf_window_units or XL_DEFAULT_PF_WIN[engine])
+        self.pf_window_units: int | None = None if pf_window_units is None else int(pf_window_units)
         self.cluster_size = int(cluster_size)
 
         cu = _get_driver()
@@ -391,7 +396,7 @@ class GPT2XLRunner:
             buf.zero_range_async(0, XL_ACT_HEADER_BYTES)
             buf.zero_range_async(XL_ACT_HEADER_BYTES, XL_ACT_SET_STRIDE)
             buf.zero_range_async(XL_ACT_HEADER_BYTES + XL_ACT_SET_STRIDE, XL_ACT_SET_STRIDE)
-            buf.zero_range_async(0x5c2000, 0x8c00)  # attn_part[2][13][5] (self-zeroed by sp==0 after every layer)
+            buf.zero_range_async(0x5c2000, 0xa000)  # attn_part + down_split[2][32] (+0x5cb000..+0x5cbfff)
         torch.cuda.synchronize()
 
     def seed_step0(self, weights: dict[str, Any], token_id: int, pos: int) -> None:
@@ -510,7 +515,13 @@ class GPT2XLRunner:
         p_mctx = ctypes.c_uint32(self.max_ctx)
         p_pos = ctypes.c_uint32(int(pos))
         p_tok = ctypes.c_uint32(int(token_id))
-        p_pfw = ctypes.c_uint32(self.pf_window_units)
+        if self.pf_window_units is not None:
+            pfw_eff = self.pf_window_units
+        elif self.engine == "f8c12":
+            pfw_eff = 1024 if (int(pos) + int(n_steps)) <= 256 else 1
+        else:
+            pfw_eff = XL_DEFAULT_PF_WIN[self.engine]
+        p_pfw = ctypes.c_uint32(pfw_eff)
         p_ns = ctypes.c_uint32(int(n_steps))
         p_u0 = ctypes.c_uint32(self.units_d0)
         p_u1 = ctypes.c_uint32(self.units_d1)
@@ -648,6 +659,11 @@ class GPT2XLRunner:
         return out
 
     def close(self) -> None:
+        if getattr(self, "max_persisting_l2", 0) > 0:
+            try:
+                self.set_apw(False)
+            except Exception:
+                pass
         if getattr(self, "_mod", None) and self._mod.value:
             self._cu.cuModuleUnload(self._mod)
             self._mod = ctypes.c_void_p()
@@ -739,7 +755,7 @@ class GPT2124MRunner:
         cubin_path: Path | None = None,
         max_ctx: int = 1024,
         allow_unplaced: bool = False,
-        use_apw: bool = True,
+        use_apw: bool | None = None,
         apw_hit_ratio: float = 1.0,
         cluster_size: int | None = None,
     ) -> None:
@@ -757,18 +773,17 @@ class GPT2124MRunner:
         self.vocab_pad = int(self.meta["vocab_pad"])
         self.lm_tiles16 = int(self.meta["lm_tiles16_per_die"])
         self.max_ctx = int(max_ctx)
-        self.use_apw = bool(use_apw)
+        self.use_apw = (engine != "f8c12") if use_apw is None else bool(use_apw)
         self.apw_hit_ratio = float(apw_hit_ratio)
 
         cu = _get_driver()
         self._cu = cu
         self.sm_side_bytes, self.placed, self.topo = detect_b200_topology(allow_unplaced=allow_unplaced)
-        self.cluster_size = (
-            int(cluster_size) if cluster_size is not None else (2 if engine in ("bf16", "lm_f8") else 1)
-        )
+        self.smem_bytes = S124M_SMEM_BYTES_BY_ENGINE[engine]
+        self.cluster_size = int(cluster_size) if cluster_size is not None else 2
         if self.cluster_size > 1 and int(self.topo.get("num_sms", 0)) % self.cluster_size != 0:
             self.cluster_size = 1
-        self.apw_schedule = "attn48" if engine in ("bf16", "lm_f8") else "orig"
+        self.apw_schedule = "attn48"
         dom0 = 0 if self.placed else None
         dom1 = 1 if self.placed else None
         if self.placed and int(self.topo.get("side0_sms", 0)) < int(self.topo.get("side1_sms", 0)):
@@ -859,7 +874,7 @@ class GPT2124MRunner:
         kname = f"gpt2_124m_{engine}_mk".encode()
         cu.check(cu.cuModuleGetFunction(ctypes.byref(self._fn), self._mod, kname), f"cuModuleGetFunction({kname})")
         cu.check(
-            cu.cuFuncSetAttribute(self._fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, S124M_SMEM_BYTES),
+            cu.cuFuncSetAttribute(self._fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, self.smem_bytes),
             "cuFuncSetAttribute(smem)",
         )
         if self.cluster_size > 1:
@@ -880,7 +895,10 @@ class GPT2124MRunner:
         if not hasattr(lib, "_gpt2_limit_bound"):
             lib.cuCtxSetLimit.argtypes = [ctypes.c_int, ctypes.c_size_t]
             lib.cuCtxSetLimit.restype = ctypes.c_int
+            lib.cuCtxResetPersistingL2Cache.argtypes = []
+            lib.cuCtxResetPersistingL2Cache.restype = ctypes.c_int
             lib._gpt2_limit_bound = True
+        lib.cuCtxResetPersistingL2Cache()
         if self.use_apw:
             want = min(self.max_persisting_l2, self.layers_buf.total_mapped_bytes)
             if lib.cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, ctypes.c_size_t(want)) == 0:
@@ -1044,7 +1062,7 @@ class GPT2124MRunner:
         cfg = _CUlaunchConfigFull()
         cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = g, 1, 1
         cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = BLOCK_THREADS, 1, 1
-        cfg.sharedMemBytes = S124M_SMEM_BYTES
+        cfg.sharedMemBytes = self.smem_bytes
         cfg.hStream = None
         attrs_list: list[_CUlaunchAttributeFull] = []
         if self.use_apw and self.persisting_l2_set > 0:
@@ -1055,7 +1073,7 @@ class GPT2124MRunner:
                 apw_bytes = self.layers_buf.total_mapped_bytes
             elif mode == 0 and self.engine == "f8c12":
                 d0_skip, d1_end = compute_exact_mirror_apw(
-                    self.half_l, self.lm_tiles16, s0, s1, 24, 18432, include_lm=True, schedule=self.apw_schedule
+                    self.half_l, self.lm_tiles16, s0, s1, 21, 18432, include_lm=True, schedule=self.apw_schedule
                 )
                 apw_base = self.layers_buf.ptr0 + d0_skip
                 apw_bytes = min((self.layers_buf.ptr1 + d1_end) - apw_base, self.max_apw_size)
@@ -1128,6 +1146,11 @@ class GPT2124MRunner:
         return out
 
     def close(self) -> None:
+        if getattr(self, "max_persisting_l2", 0) > 0:
+            try:
+                self.set_apw(False)
+            except Exception:
+                pass
         if getattr(self, "_mod", None) and self._mod.value:
             self._cu.cuModuleUnload(self._mod)
             self._mod = ctypes.c_void_p()

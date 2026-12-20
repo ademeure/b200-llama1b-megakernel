@@ -24,10 +24,10 @@
 //   - Cold direct-TMEM dirty-mask escape patcher (UBMSK.W, zero skipped escapes) + F8C12 STEP_END embed decode.
 //
 // VERIFIED 1x B200 (Dual-Die Single-GPU, 78/70 SKU, cl=2, attn48, 5w+10t, 247,087,104 B raw BF16, diff=0.0 vs bf16):
-//   c32_s16=116.34us (8,595.5 tok/s, 2.124 TB/s eq) | c32_s127=120.66us (8,287.6 tok/s, 2.048 TB/s eq)
-//   c512_s16=141.72us (7,056.1 tok/s, 1.743 TB/s eq) | c896_s127=147.31us (6,788.6 tok/s, 1.677 TB/s eq)
-//   NCU SS (s48-s16)/32: 65.65 MB/st (-23.8% vs bf16), 0.567 TB/s actual (7.30%), L2=67.60%, no_inst=0.46%
-//   chat --verify: 114.09us (8,764.8 tok/s, 2.166 TB/s eq), matches bf16 & f8c12 identically on HF weights
+//   c32_s16=111.31us (8,983.9 tok/s, 2.220 eq) | c32_s48=112.20us (8,912.7 tok/s, 2.202 eq)
+//   c32_s127=116.78us (8,563.0 tok/s, 2.116 eq) | c512_s16=137.67us (7,264.0 eq=1.795) | c896_s127=142.91us (6,997.3)
+//   NCU c32_s48 (1-launch): R=70.27 W=0.79 TOT=71.06 MB/st (-21.5% vs bf16), 0.627 TB/s act, 2.180 eq, L2=67.71%
+//   chat --verify (33 tok): 112.13us (8,918.2 tok/s, 2.204 eq), eq_bf16=True (8/33 vs HF BF16)
 //
 // KERNEL ABI (c[0x0], 20 params, verified via cuobjdump on sm_100a):
 //   0x380:w0  0x388:w1  0x390:lm0  0x398:lm1  0x3a0:aux  0x3a8:aux_offs  0x3b0:rw0  0x3b8:rw1
@@ -531,275 +531,6 @@ gpt2_124m_lm_f8_mk(
     BRA.U pp_tq_dequeue
 
     // ---- Simple 1-Task Batched F8C12 LM Streamer (ELL2 em0, ping-pong, R2:3 esc, tight {S1 Y}, NO prefetch) ----
-    hyb_w07_lm_batch:
-    ULOP3.LUT UR36, UR26, 0x1, URZ, 0xc0, !UPT          // start_par = dyn_idx & 1
-    ULOP3.LUT UR36, UR36, UR20, URZ, 0x3c, !UPT         // offset = start_par ^ my_set
-    UIADD3 UR59, UPT, UPT, UR26, UR36, URZ
-    USHF.R.U32.HI UR59, URZ, 0x1, UR59                  // my_a_lap = (dyn_idx + offset) >> 1
-    ULOP3.LUT UR38, UR36, 0x1, URZ, 0x3c, !UPT          // 1 - offset
-    UIADD3 UR58, UPT, UPT, UR50, UR38, URZ
-    USHF.R.U32.HI UR58, URZ, 0x1, UR58                  // my_cnt = (n_tiles + 1 - offset) >> 1
-    UIADD3 UR26, UPT, UPT, UR26, UR50, URZ              // dyn_idx += n_tiles (ALL W0..7 warps!)
-    UISETP.EQ.U32.AND UP0, UPT, UR58, URZ, UPT
-    BRA.U UP0, pp_tq_dequeue
-    UIMAD UR38, UR36, UR6, UR49                         // my_tile0 = my_rank + offset * die_sms
-    MOV R22, UR38
-    MOV R24, UR38
-    MOV R30, UR38
-    IMAD.WIDE.U32 R22, R22, 0x4800, R14                 // low ptr
-    IMAD.WIDE.U32 R24, R24, 0x4800, R10                 // nib ptr
-    IMAD.WIDE.U32 R30, R30, 0x20, R18                   // em0 ptr (50 KiB total -> keep hot in L2!)
-    UIMAD UR60, UR6, 0x9000, URZ                        // stride_w  = 2 * die_sms * 0x4800
-    UIMAD UR61, UR6, 0x40, URZ                          // stride_em = 2 * die_sms * 0x20
-    UIMAD UR54, UR20, 0x30, URZ                         // dynamic tmem_col = my_set * 48
-    ULEA UR34, UR20, UR16, 0x3                          // &a_full[my_set]
-
-    hyb_lm_pipe_loop:
-    LDG.E.NA.EFL2.LTC256B.256.CONSTANT R36, R32, desc[UR44][R22.64] {S4 W2 R- B0,1,2,3,4,5}
-    LDG.E.128.CONSTANT R56, desc[UR44][R24.64+0x1000] {S4 W2}
-    LDG.E.64.CONSTANT R26, desc[UR42][R30.64] {S4 W3}
-    LDG.E.NA.EFL2.LTC256B.256.CONSTANT R44, R40, desc[UR44][R22.64+0x1800] {S4 W4}
-    LDG.E.NA.EFL2.LTC256B.256.CONSTANT R52, R48, desc[UR44][R22.64+0x3000] {S4 W4}
-    LDG.E.128.CONSTANT R60, desc[UR44][R24.64+0x2800] {S4 W4}
-    LDG.E.128.CONSTANT R64, desc[UR44][R24.64+0x4000] {S1 W4}
-    @P4 R2UR UR35, R26 {S2 W- R- B3}
-    LOP3.LUT R79, R27, 0xffffff, RZ, 0xc0, !PT
-    PRMT R70, R27, 0x3333, RZ
-    PRMT R69, R27, 0x3333, RZ
-    R2UR UR36, R79
-    IADD3 R2, R17, UR35, RZ
-    UISETP.NE.U32.AND UP3, UPT, UR36, URZ, UPT
-    ISETP.LT.U32.AND P0, PT, R17, UR36, PT
-    IMAD.WIDE.U32 R2, R2, 0x4, R122
-    @P0 LDG.E R28, desc[UR42][R2.64] {S1 W1 R- B-}
-    // Block 0 (low=R32..39, nib=R56..59 -> R80..95, tight {S1 Y})
-    LOP3.LUT R71, R56, 0x87878787, RZ, 0xc0, !PT {S1 Y W- R- B2}
-    LOP3.LUT R72, R57, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    LOP3.LUT R73, R58, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    LOP3.LUT R74, R59, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    SHF.R.W.U32 R56, R56, 0x4, R56 {S1 Y}
-    IMAD.IADD R71, R70, 0x1, R71 {S1 Y}
-    SHF.R.W.U32 R57, R57, 0x4, R57 {S1 Y}
-    IMAD.IADD R72, R70, 0x1, R72 {S1 Y}
-    SHF.R.W.U32 R58, R58, 0x4, R58 {S1 Y}
-    IMAD.IADD R73, R70, 0x1, R73 {S1 Y}
-    LOP3.LUT R75, R56, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    IMAD.IADD R74, R70, 0x1, R74 {S1 Y}
-    SHF.R.W.U32 R59, R59, 0x4, R59 {S2 Y}
-    LOP3.LUT R76, R57, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    LOP3.LUT R77, R58, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    LOP3.LUT R78, R59, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    PRMT R80, R32, 0x5140, R71 {S1 Y W- R- B0}
-    IMAD.IADD R75, R69, 0x1, R75 {S1 Y}
-    PRMT R81, R32, 0x7362, R71 {S1 Y}
-    PRMT R82, R33, 0x5140, R72 {S1 Y}
-    IMAD.IADD R76, R69, 0x1, R76 {S1 Y}
-    PRMT R83, R33, 0x7362, R72 {S1 Y}
-    USHF.L.U32 UR39, UR59, 0x1f, URZ {S1 Y}
-    PRMT R88, R36, 0x5140, R73 {S1 Y}
-    IMAD.IADD R77, R69, 0x1, R77 {S1 Y}
-    PRMT R89, R36, 0x7362, R73 {S3 Y}
-    MOV R79, UR39 {S1 Y}
-    PRMT R90, R37, 0x5140, R74 {S1 Y}
-    IMAD.IADD R78, R69, 0x1, R78 {S1 Y}
-    PRMT R91, R37, 0x7362, R74 {S1 Y}
-    PRMT R84, R34, 0x5140, R75 {S1 Y}
-    PRMT R85, R34, 0x7362, R75 {S1 Y}
-    PRMT R86, R35, 0x5140, R76 {S1 Y}
-    PRMT R87, R35, 0x7362, R76 {S1 Y}
-    PRMT R92, R38, 0x5140, R77 {S1 Y}
-    PRMT R93, R38, 0x7362, R77 {S1 Y}
-    PRMT R94, R39, 0x5140, R78 {S1 Y}
-    PRMT R95, R39, 0x7362, R78 {S7 Y}
-    hyb_lm_wait_ae:
-    SYNCS.PHASECHK.TRANS64.TRYWAIT P1, [UR34+0x10], R79
-    @!P1 BRA.U.ANY hyb_lm_wait_ae
-    STTM.x16 tmem[UR54], R80 {S1 W- R0 B-}
-    // Block 1 (low=R40..47, nib=R60..63 -> R96..111 ping-pong! ZERO B0 wait!)
-    LOP3.LUT R71, R60, 0x87878787, RZ, 0xc0, !PT {S1 Y W- R- B4}
-    LOP3.LUT R72, R61, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    LOP3.LUT R73, R62, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    LOP3.LUT R74, R63, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    SHF.R.W.U32 R60, R60, 0x4, R60 {S1 Y}
-    IMAD.IADD R71, R70, 0x1, R71 {S1 Y}
-    SHF.R.W.U32 R61, R61, 0x4, R61 {S1 Y}
-    IMAD.IADD R72, R70, 0x1, R72 {S1 Y}
-    SHF.R.W.U32 R62, R62, 0x4, R62 {S1 Y}
-    IMAD.IADD R73, R70, 0x1, R73 {S1 Y}
-    LOP3.LUT R75, R60, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    IMAD.IADD R74, R70, 0x1, R74 {S1 Y}
-    SHF.R.W.U32 R63, R63, 0x4, R63 {S2 Y}
-    LOP3.LUT R76, R61, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    LOP3.LUT R77, R62, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    LOP3.LUT R78, R63, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    PRMT R96, R40, 0x5140, R71 {S1 Y}
-    IMAD.IADD R75, R69, 0x1, R75 {S1 Y}
-    PRMT R97, R40, 0x7362, R71 {S1 Y}
-    PRMT R98, R41, 0x5140, R72 {S1 Y}
-    IMAD.IADD R76, R69, 0x1, R76 {S1 Y}
-    PRMT R99, R41, 0x7362, R72 {S1 Y}
-    PRMT R104, R44, 0x5140, R73 {S1 Y}
-    IMAD.IADD R77, R69, 0x1, R77 {S1 Y}
-    PRMT R105, R44, 0x7362, R73 {S1 Y}
-    PRMT R106, R45, 0x5140, R74 {S1 Y}
-    IMAD.IADD R78, R69, 0x1, R78 {S1 Y}
-    PRMT R107, R45, 0x7362, R74 {S1 Y}
-    PRMT R100, R42, 0x5140, R75 {S1 Y}
-    PRMT R101, R42, 0x7362, R75 {S1 Y}
-    PRMT R102, R43, 0x5140, R76 {S1 Y}
-    PRMT R103, R43, 0x7362, R76 {S1 Y}
-    PRMT R108, R46, 0x5140, R77 {S1 Y}
-    PRMT R109, R46, 0x7362, R77 {S1 Y}
-    PRMT R110, R47, 0x5140, R78 {S1 Y}
-    PRMT R111, R47, 0x7362, R78 {S5 Y}
-    STTM.x16 tmem[UR54+0x10], R96 {S1 W- R5 B-}
-    // Block 2 (low=R48..55, nib=R64..67 -> R80..95)
-    LOP3.LUT R71, R64, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    LOP3.LUT R72, R65, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    LOP3.LUT R73, R66, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    LOP3.LUT R74, R67, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    SHF.R.W.U32 R64, R64, 0x4, R64 {S1 Y}
-    IMAD.IADD R71, R70, 0x1, R71 {S1 Y}
-    SHF.R.W.U32 R65, R65, 0x4, R65 {S1 Y}
-    IMAD.IADD R72, R70, 0x1, R72 {S1 Y}
-    SHF.R.W.U32 R66, R66, 0x4, R66 {S1 Y}
-    IMAD.IADD R73, R70, 0x1, R73 {S1 Y}
-    LOP3.LUT R75, R64, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    IMAD.IADD R74, R70, 0x1, R74 {S1 Y}
-    SHF.R.W.U32 R67, R67, 0x4, R67 {S2 Y}
-    LOP3.LUT R76, R65, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    LOP3.LUT R77, R66, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    LOP3.LUT R78, R67, 0x87878787, RZ, 0xc0, !PT {S1 Y}
-    PRMT R80, R48, 0x5140, R71 {S1 Y W- R- B0}
-    IMAD.IADD R75, R69, 0x1, R75 {S1 Y}
-    PRMT R81, R48, 0x7362, R71 {S1 Y}
-    PRMT R82, R49, 0x5140, R72 {S1 Y}
-    IMAD.IADD R76, R69, 0x1, R76 {S1 Y}
-    PRMT R83, R49, 0x7362, R72 {S1 Y}
-    PRMT R88, R52, 0x5140, R73 {S1 Y}
-    IMAD.IADD R77, R69, 0x1, R77 {S1 Y}
-    PRMT R89, R52, 0x7362, R73 {S1 Y}
-    PRMT R90, R53, 0x5140, R74 {S1 Y}
-    IMAD.IADD R78, R69, 0x1, R78 {S1 Y}
-    PRMT R91, R53, 0x7362, R74 {S1 Y}
-    PRMT R84, R50, 0x5140, R75 {S1 Y}
-    PRMT R85, R50, 0x7362, R75 {S1 Y}
-    PRMT R86, R51, 0x5140, R76 {S1 Y}
-    PRMT R87, R51, 0x7362, R76 {S1 Y}
-    PRMT R92, R54, 0x5140, R77 {S1 Y}
-    PRMT R93, R54, 0x7362, R77 {S1 Y}
-    PRMT R94, R55, 0x5140, R78 {S1 Y}
-    PRMT R95, R55, 0x7362, R78 {S5 Y W- R- B5}
-    STTM.x16 tmem[UR54+0x20], R80 {S1 W- R0 B-}
-    BRA.U UP3, hyb_lm_patch_escapes_cold
-    FENCE.VIEW.ASYNC.T {S2 W5 R- B-}
-    hyb_lm_signal_af:
-    @P4 SYNCS.ARRIVE.TRANS64.A1T0 RZ, [UR34], RZ {S2 W- R0 B5}
-    UIADD3 UR59, UPT, UPT, UR59, 0x1, URZ
-    UIADD3 UR58, UPT, UPT, UR58, -0x1, URZ
-    IADD3 R22, P1, PT, R22, UR60, RZ
-    IADD3.X R23, PT, PT, R23, RZ, RZ, P1, !PT
-    IADD3 R24, P1, PT, R24, UR60, RZ
-    IADD3.X R25, PT, PT, R25, RZ, RZ, P1, !PT
-    IADD3 R30, P1, PT, R30, UR61, RZ
-    IADD3.X R31, PT, PT, R31, RZ, RZ, P1, !PT
-    UISETP.NE.U32.AND UP0, UPT, UR58, URZ, UPT
-    BRA.U UP0, hyb_lm_pipe_loop
-    BRA.U pp_tq_dequeue {S5 W- R- B0,1,2,3,4,5}
-
-    hyb_lm_patch_escapes_cold:
-    FENCE.VIEW.ASYNC.T {S2 W5 R- B0}
-    UISETP.GT.U32.AND UP0, UPT, UR36, 0x1, UPT
-    UMOV UR37, URZ
-    BRA.U UP0, hyb_lm_esc_batch_setup
-    @P4 R2UR UR38, R28 {S13 Y W- R- B1}
-    ULOP3.LUT UP0, URZ, UR38, 0x1, URZ, 0xc0, !UPT
-    USHF.R.U32.HI UR40, URZ, 0x4, UR38
-    ULOP3.LUT UR40, UR40, 0x3c, URZ, 0xc0, !UPT
-    USHF.R.U32.HI UR41, URZ, 0x1, UR38
-    ULOP3.LUT UR33, UR41, 0x3, URZ, 0xc0, !UPT
-    ULOP3.LUT UR40, UR40, UR33, URZ, 0xfc, !UPT
-    UIADD3 UR40, UPT, UPT, UR40, UR54, URZ
-    ULOP3.LUT UR41, UR41, 0x1c, URZ, 0xc0, !UPT
-    USHF.R.U32.HI UR33, URZ, 0xc, UR38
-    ULOP3.LUT UR33, UR33, 0x3, URZ, 0xc0, !UPT
-    ULOP3.LUT UR41, UR41, UR33, URZ, 0xfc, !UPT
-    ISETP.EQ.U32.AND P0, PT, R17, UR41, PT
-    USHF.R.U32.HI UR33, URZ, 0x10, UR38
-    MOV R76, UR33
-    UMOV UR33, 0x3254
-    @UP0 UMOV UR33, 0x5410
-    LDTM R75, tmem[UR40] {S2 W0 R- B5}
-    @P0 PRMT R75, R75, UR33, R76 {S5 W- R- B0}
-    STTM tmem[UR40], R75 {S2 W- R0 B-}
-    FENCE.VIEW.ASYNC.T {S3 W5 R- B0}
-    BRA.U hyb_lm_signal_af
-    hyb_lm_esc_batch_setup:
-    SHF.R.U32.HI R77, RZ, 0x4, R28.reuse {S2 W- R- B1}
-    SHF.R.U32.HI R73, RZ, 0x1, R28.reuse
-    SHF.R.U32.HI R74, RZ, 0x6, R28.reuse
-    SHF.L.U32    R75, R28.reuse, 0xb, RZ
-    LOP3.LUT     R77, R77, 0x3c, RZ, 0xc0, !PT
-    LOP3.LUT     R76, R73.reuse, 0x3, RZ, 0xc0, !PT
-    LOP3.LUT     R73, R73, 0x1c, RZ, 0xc0, !PT
-    LOP3.LUT     R74, R74, 0xc0, RZ, 0xc0, !PT
-    LOP3.LUT     R75, R75, 0x800, RZ, 0xc0, !PT
-    LOP3.LUT     R77, R77, R76, R75, 0xfe, !PT
-    SHF.L.U32    R73, R73, 0x6, RZ
-    LOP3.LUT     R28, R28, 0xffff0000, RZ, 0xc0, !PT
-    LOP3.LUT     R73, R73, R74, R77, 0xfe, !PT
-    LOP3.LUT     R28, R28, R73, RZ, 0xfc, !PT
-    UIADD3 UR53, UPT, UPT, UR36, URZ, URZ
-    UISETP.GT.U32.AND UP0, UPT, UR53, 0x20, UPT
-    @UP0 UMOV UR53, 0x20
-    UMOV UR48, URZ
-    UMOV UR49, URZ
-    MOV R73, UR37
-    SHFL.IDX PT, R74, R28, R73, 0x1f {S2 W1 R- B-}
-    R2UR UR38, R74 {S13 Y W- R- B1}
-    hyb_lm_esc_inner_loop:
-    UIADD3 UR37, UPT, UPT, UR37, 0x1, URZ
-    UISETP.LT.U32.AND UP5, UPT, UR37, UR53, UPT
-    ULOP3.LUT UR40, UR38, 0x3f, URZ, 0xc0, !UPT
-    USHF.R.U32.HI UR41, URZ, 0x6, UR38
-    ULOP3.LUT UR41, UR41, 0x1f, URZ, 0xc0, !UPT
-    ULOP3.LUT UP0, URZ, UR38, 0x800, URZ, 0xc0, !UPT
-    USHF.R.U32.HI UR33, URZ, 0x10, UR38
-    MOV R73, UR37
-    UISETP.GE.U32.AND UP1, UPT, UR40, 0x20, UPT
-    UBMSK.W UR39, UR40, 0x1
-    USEL UR50, UR49, UR48, UP1
-    ULOP3.LUT UP6, URZ, UR50, UR39, URZ, 0xc0, !UPT
-    UIADD3 UR40, UPT, UPT, UR40, UR54, URZ
-    ISETP.EQ.U32.AND P0, PT, R17, UR41, PT
-    MOV R76, UR33
-    UMOV UR33, 0x3254
-    @UP0 UMOV UR33, 0x5410
-    SHFL.IDX PT, R74, R28, R73, 0x1f {S2 W1 R- B-}
-    BRA.U !UP6, hyb_lm_esc_no_fence
-    FENCE.VIEW.ASYNC.T {S2 W5 R- B-}
-    UMOV UR48, URZ
-    UMOV UR49, URZ
-    hyb_lm_esc_no_fence:
-    LDTM R75, tmem[UR40] {S1 W0 R- B0,5}
-    @!UP1 ULOP3.LUT UR48, UR48, UR39, URZ, 0xfc, !UPT
-    @UP1  ULOP3.LUT UR49, UR49, UR39, URZ, 0xfc, !UPT
-    R2UR UR38, R74 {S2 W- R- B1}
-    @P0 PRMT R75, R75, UR33, R76 {S5 W- R- B0}
-    STTM tmem[UR40], R75 {S1 W- R0 B-}
-    BRA.U UP5, hyb_lm_esc_inner_loop
-    FENCE.VIEW.ASYNC.T {S2 W5 R- B0}
-    UISETP.LE.U32.AND UP0, UPT, UR36, 0x20, UPT
-    BRA.U UP0, hyb_lm_signal_af
-    UIADD3 UR36, UPT, UPT, UR36, -0x20, URZ
-    UIADD3 UR35, UPT, UPT, UR35, 0x20, URZ
-    IADD3 R70, R17, UR35, RZ
-    ISETP.LT.U32.AND P0, PT, R17, UR36, PT
-    IMAD.WIDE.U32 R70, R70, 0x4, R122
-    @P0 LDG.E R28, desc[UR42][R70.64] {S1 W1 R- B-}
-    UMOV UR37, URZ
-    BRA.U hyb_lm_esc_batch_setup
-
     pp_w07_step_end:
     // Ensure step-0 smem_pin[0..7] writes by W0..3 and W4..7 are visible to both warp-sets for steps >= 1!
     UISETP.EQ.U32.AND UP0, UPT, UR52, URZ, UPT
@@ -2698,112 +2429,8 @@ gpt2_124m_lm_f8_mk(
     @UP1 UMOV UR58, 0x1
     UISETP.EQ.U32.AND UP1, UPT, UR58, UR24, UPT         // winner die?
     BRA.U !UP1, pp_w811_se_wait_amx
-    USHF.L.U32 UR50, UR24, 0x3, URZ                     // side * 8 (hoisted ahead of LDCU!)
-    UIMAD UR45, UR24, -0x6230, UR38                     // local_tok
-    USHF.R.U32.HI UR46, URZ, 0x4, UR45                  // tile = local_tok >> 4
-    ULOP3.LUT UR45, UR45, 0xf, URZ, 0xc0, !UPT          // row = local_tok & 15
-    USHF.R.U32.HI UR56, URZ, 0x2, UR45                  // wq = row >> 2
-    ULOP3.LUT UR57, UR45, 0x3, URZ, 0xc0, !UPT          // r4 = row & 3
-    LDCU.64 UR38, c[0x0][UR50+0x3f8]                    // em_own (LM-only!)
-    LDCU.64 UR48, c[0x0][UR50+0x390]                    // lm_own (F8C12!)
-    UIMAD.WIDE.U32 UR48, UR46, 0x4800, UR48             // &lm_own[tile] (18 KiB stride!)
-    UIMAD.WIDE.U32 UR50, UR5, 0x20, UR38                // UR50:51 = esc_pool_own
-    USHF.L.U32 UR36, UR46, 0x5, URZ
-    ULEA UR36, UR56, UR36, 0x3                          // tile * 32 + wq * 8
-    MOV R24, UR36
-    IADD3 R24, P0, PT, R24, UR38, RZ
-    IADD3.X R25, PT, PT, RZ, UR39, RZ, P0, !PT
-    LDG.E.64 R72, [R24.64]                              // {esc_off, (hb << 24) | esc_cnt}
-    // Overlap all 6 lm_own LDG.E.64s (R74..R85) with em_own RTT (0x1800 stride/block!)
-    USHF.L.U32 UR58, UR56, 0x5, URZ                     // wq * 32
-    SHF.R.U32.HI R35, RZ, 0x4, R17                      // wave0 = lane >> 4
-    LOP3.LUT R37, R17, 0x8, RZ, 0xc0, !PT
-    SHF.R.U32.HI R37, RZ, 0x3, R37                      // invariant half = (lane >> 3) & 1
-    LOP3.LUT R36, R17, 0x7, RZ, 0xc0, !PT               // j = lane & 7
-    SHF.L.U32 R38, R36, 0x2, RZ
-    IADD3 R39, R38, UR58, RZ
-    IADD3 R39, R39, UR57, RZ
-    SHF.L.U32 R41, R39, 0x5, RZ
-    LOP3.LUT R42, R35, 0x1, RZ, 0xc0, !PT
-    SHF.L.U32 R43, R42, 0x4, RZ
-    SHF.L.U32 R44, R37, 0x3, RZ
-    IADD3 R41, R41, R43, RZ
-    IADD3 R41, R41, R44, RZ
-    SHF.L.U32 R45, R39, 0x4, RZ
-    SHF.L.U32 R46, R42, 0x3, RZ
-    IADD3 R45, R45, R46, RZ
-    IADD3 R45, R45, 0x1000, RZ
-    IADD3 R64, P3, PT, R41, UR48, RZ
-    IADD3.X R65, PT, PT, RZ, UR49, RZ, P3, !PT
-    IADD3 R66, P3, PT, R45, UR48, RZ
-    IADD3.X R67, PT, PT, RZ, UR49, RZ, P3, !PT
-    LDG.E.64 R74, [R64.64]                              // low iter 0
-    LDG.E.64 R76, [R64.64+0x1800]                       // low iter 1
-    LDG.E.64 R78, [R64.64+0x3000]                       // low iter 2
-    LDG.E.64 R80, [R66.64]                              // nib iter 0
-    LDG.E.64 R82, [R66.64+0x1800]                       // nib iter 1
-    LDG.E.64 R84, [R66.64+0x3000]                       // nib iter 2
-    R2UR UR60, R72                                      // esc_off
-    R2UR UR61, R73                                      // (hb << 24) | esc_cnt
-    USHF.R.U32.HI UR38, URZ, 0x18, UR61
-    UIMAD UR38, UR38, 0x01010101, URZ                   // UR38 = hb4
-    // Decode 96 groups of 8 BF16 (K=768, group_waves=2) -> smem + 0x0800 (mha_merge, idle at STEP_END).
-    MOV R33, R17
-    hyb_emb_decode_loop:
-    ISETP.LT.U32.AND P1, PT, R33, 0x60, PT
-    MOV R40, R74
-    MOV R41, R75
-    MOV R42, R80
-    MOV R43, R81
-    SHF.R.W.U32 R48, R42, 0x4, R42
-    SHF.R.W.U32 R49, R43, 0x4, R43
-    ISETP.NE.U32.AND P3, PT, R37, RZ, PT
-    SEL R50, R48, R42, P3
-    SEL R51, R49, R43, P3
-    MOV R52, UR38
-    LOP3.LUT R50, R50, 0x87878787, RZ, 0xc0, !PT
-    LOP3.LUT R51, R51, 0x87878787, RZ, 0xc0, !PT
-    IADD3 R50, R50, R52, RZ
-    IADD3 R51, R51, R52, RZ
-    PRMT R44, R40.reuse, 0x5140, R50.reuse
-    PRMT R45, R40, 0x7362, R50
-    PRMT R46, R41.reuse, 0x5140, R51.reuse
-    PRMT R47, R41, 0x7362, R51
-    SHF.L.U32 R38, R33, 0x4, RZ
-    @P1 STS.128 [R38+UR16+0x0800], R44
-    MOV R74, R76
-    MOV R75, R77
-    MOV R76, R78
-    MOV R77, R79
-    MOV R80, R82
-    MOV R81, R83
-    MOV R82, R84
-    MOV R83, R85
-    IADD3 R33, R33, 0x20, RZ
-    ISETP.LT.U32.AND P0, PT, R33, 0x60, PT
-    @P0 BRA.U.ANY hyb_emb_decode_loop
-    ULOP3.LUT UR37, UR61, 0xffffff, URZ, 0xc0, !UPT
-    UIADD3 UR38, UPT, UPT, UR16, 0x0800, URZ
-    MOV R33, R17
-    hyb_emb_esc_loop:
-    ISETP.LT.U32.AND P0, PT, R33, UR37, PT
-    VOTEU.ANY UP1, P0
-    BRA.U !UP1, hyb_emb_esc_done
-    IADD3 R34, R33, UR60, RZ
-    LEA R64, P2, R34, UR50, 0x2
-    IADD3.X R65, PT, PT, RZ, UR51, RZ, P2, !PT
-    @P0 LDG.E R35, [R64.64]
-    SHF.R.U32.HI R36, RZ, 0xc, R35
-    LOP3.LUT R36, R36, 0x3, RZ, 0xc0, !PT
-    ISETP.EQ.U32.AND P2, PT, R36, UR57, P0
-    LOP3.LUT R37, R35, 0xfff, RZ, 0xc0, !PT
-    SHF.R.U32.HI R38, RZ, 0x10, R35
-    SHF.L.U32 R37, R37, 0x1, RZ
-    IADD3 R37, R37, UR38, RZ
-    @P2 STS.U16 [R37], R38
-    IADD3 R33, R33, 0x20, RZ
-    BRA.U hyb_emb_esc_loop
-    hyb_emb_esc_done:
+    BRA.U hyb_emb_f8_decode
+    hyb_emb_ret:
     ISETP.EQ.U32.AND P3, PT, RZ, UR18, P4
     ISETP.LT.U32.AND P5, PT, R17, 0x4, PT
     UIADD3 UR40, UPT, UPT, UR52, 0x1, URZ
@@ -3056,5 +2683,408 @@ gpt2_124m_lm_f8_mk(
     @P0 STG.E.128.STRONG.GPU [R26.U32+UR10], RZ
     FENCE.VIEW.ASYNC.G
     EXIT;
+
+    // =================================================================================================================
+    // COLD SECTIONS (relocated after EXIT so BF16 layer hot loops stay compact in I-cache!)
+    // =================================================================================================================
+    // =================================================================================================================
+    // COLD: Batched F8C12 LM Streamer (Cross-Iter SW-Pipelined, .NA.LTC256B, relocated after EXIT!)
+    // =================================================================================================================
+    hyb_w07_lm_batch:
+    ULOP3.LUT UR36, UR26, 0x1, URZ, 0xc0, !UPT          // start_par = dyn_idx & 1
+    ULOP3.LUT UR36, UR36, UR20, URZ, 0x3c, !UPT         // offset = start_par ^ my_set
+    UIADD3 UR59, UPT, UPT, UR26, UR36, URZ
+    USHF.R.U32.HI UR59, URZ, 0x1, UR59                  // my_a_lap = (dyn_idx + offset) >> 1
+    ULOP3.LUT UR38, UR36, 0x1, URZ, 0x3c, !UPT          // 1 - offset
+    UIADD3 UR58, UPT, UPT, UR50, UR38, URZ
+    USHF.R.U32.HI UR58, URZ, 0x1, UR58                  // my_cnt = (n_tiles + 1 - offset) >> 1
+    UIADD3 UR26, UPT, UPT, UR26, UR50, URZ              // dyn_idx += n_tiles (ALL W0..7 warps!)
+    UISETP.EQ.U32.AND UP0, UPT, UR58, URZ, UPT
+    BRA.U UP0, pp_tq_dequeue
+    UIMAD UR38, UR36, UR6, UR49                         // my_tile0 = my_rank + offset * die_sms
+    MOV R22, UR38
+    MOV R24, UR38
+    MOV R124, UR38
+    IMAD.WIDE.U32 R22, R22, 0x4800, R14                 // R22:23 = low ptr
+    IMAD.WIDE.U32 R24, R24, 0x4800, R10                 // R24:25 = nib ptr
+    IMAD.WIDE.U32 R124, R124, 0x20, R18                 // R124:125 = em0 ptr (safe across escapes!)
+    UIMAD UR60, UR6, 0x9000, URZ                        // stride_w  = 2 * die_sms * 0x4800
+    UIMAD UR61, UR6, 0x40, URZ                          // stride_em = 2 * die_sms * 0x20
+    UIMAD UR54, UR20, 0x30, URZ                         // dynamic tmem_col = my_set * 48
+    ULEA UR34, UR20, UR16, 0x3                          // &a_full[my_set]
+    // Prologue: issue iter-0 loads into R32..67, R26:27
+    LDG.E.NA.EFL2.LTC256B.256.CONSTANT R36, R32, desc[UR44][R22.64] {S4 W2 R- B0,1,2,3,4,5}
+    LDG.E.NA.LTC256B.128.CONSTANT R56, desc[UR44][R24.64+0x1000] {S4 W2}
+    LDG.E.64.CONSTANT R26, desc[UR42][R124.64] {S4 W3}
+    LDG.E.NA.EFL2.LTC256B.256.CONSTANT R44, R40, desc[UR44][R22.64+0x1800] {S4 W4}
+    LDG.E.NA.EFL2.LTC256B.256.CONSTANT R52, R48, desc[UR44][R22.64+0x3000] {S4 W4}
+    LDG.E.NA.LTC256B.128.CONSTANT R60, desc[UR44][R24.64+0x2800] {S4 W4}
+    LDG.E.NA.LTC256B.128.CONSTANT R64, desc[UR44][R24.64+0x4000] {S1 W4}
+
+    hyb_lm_pipe_loop:
+    // Drain cur meta (W3) and issue cur escape prefetch (W1) BEFORE next LDG overwrites R26:27!
+    @P4 R2UR UR35, R26 {S2 W- R- B1,3}
+    LOP3.LUT R79, R27.reuse, 0xffffff, RZ, 0xc0, !PT
+    PRMT R70, R27.reuse, 0x3333, RZ
+    PRMT R69, R27, 0x3333, RZ
+    R2UR UR36, R79
+    IADD3 R2, R17, UR35, RZ
+    UISETP.NE.U32.AND UP3, UPT, UR36, URZ, UPT
+    ISETP.LT.U32.AND P0, PT, R17, UR36, PT
+    IMAD.WIDE.U32 R2, R2, 0x4, R122
+    @P0 LDG.E R28, desc[UR42][R2.64] {S1 W1 R- B-}
+    // Block 0 (low=R32..39, nib=R56..59 -> R80..95)
+    LOP3.LUT R71, R56, 0x87878787, RZ, 0xc0, !PT {S1 Y W- R- B2}
+    LOP3.LUT R72, R57, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R73, R58, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R74, R59, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    SHF.R.W.U32 R56, R56, 0x4, R56 {S1 Y}
+    IMAD.IADD R71, R70, 0x1, R71 {S1 Y}
+    SHF.R.W.U32 R57, R57, 0x4, R57 {S1 Y}
+    IMAD.IADD R72, R70, 0x1, R72 {S1 Y}
+    SHF.R.W.U32 R58, R58, 0x4, R58 {S1 Y}
+    IMAD.IADD R73, R70, 0x1, R73 {S1 Y}
+    LOP3.LUT R75, R56, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    IMAD.IADD R74, R70, 0x1, R74 {S1 Y}
+    SHF.R.W.U32 R59, R59, 0x4, R59 {S2 Y}
+    LOP3.LUT R76, R57, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R77, R58, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R78, R59, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    PRMT R80, R32, 0x5140, R71 {S1 Y W- R- B0}
+    IMAD.IADD R75, R69, 0x1, R75 {S1 Y}
+    PRMT R81, R32, 0x7362, R71 {S1 Y}
+    PRMT R82, R33, 0x5140, R72 {S1 Y}
+    IMAD.IADD R76, R69, 0x1, R76 {S1 Y}
+    PRMT R83, R33, 0x7362, R72 {S1 Y}
+    USHF.L.U32 UR39, UR59, 0x1f, URZ {S1 Y}
+    PRMT R88, R36, 0x5140, R73 {S1 Y}
+    IMAD.IADD R77, R69, 0x1, R77 {S1 Y}
+    PRMT R89, R36, 0x7362, R73 {S3 Y}
+    MOV R79, UR39 {S1 Y}
+    PRMT R90, R37, 0x5140, R74 {S1 Y}
+    IMAD.IADD R78, R69, 0x1, R78 {S1 Y}
+    PRMT R91, R37, 0x7362, R74 {S1 Y}
+    PRMT R84, R34, 0x5140, R75 {S1 Y}
+    PRMT R85, R34, 0x7362, R75 {S1 Y}
+    PRMT R86, R35, 0x5140, R76 {S1 Y}
+    PRMT R87, R35, 0x7362, R76 {S1 Y}
+    PRMT R92, R38, 0x5140, R77 {S1 Y}
+    PRMT R93, R38, 0x7362, R77 {S1 Y}
+    PRMT R94, R39, 0x5140, R78 {S1 Y}
+    PRMT R95, R39, 0x7362, R78 {S7 Y}
+    hyb_lm_wait_ae:
+    SYNCS.PHASECHK.TRANS64.TRYWAIT P1, [UR34+0x10], R79
+    @!P1 BRA.U.ANY hyb_lm_wait_ae
+    STTM.x16 tmem[UR54], R80 {S1 W- R0 B-}
+    // Block 0 (R32..39, R56..59) and meta (R26:27) are dead! Prefetch next Block 0 (W2) + meta (W3) NOW!
+    UISETP.GT.U32.AND UP0, UPT, UR58, 0x1, UPT
+    BRA.U !UP0, hyb_lm_no_pf0
+    IADD3 R22, P1, PT, R22, UR60, RZ
+    IADD3.X R23, PT, PT, R23, RZ, RZ, P1, !PT
+    IADD3 R24, P1, PT, R24, UR60, RZ
+    IADD3.X R25, PT, PT, R25, RZ, RZ, P1, !PT
+    IADD3 R124, P1, PT, R124, UR61, RZ
+    IADD3.X R125, PT, PT, R125, RZ, RZ, P1, !PT
+    LDG.E.NA.EFL2.LTC256B.256.CONSTANT R36, R32, desc[UR44][R22.64] {S4 W2 R- B-}
+    LDG.E.NA.LTC256B.128.CONSTANT R56, desc[UR44][R24.64+0x1000] {S4 W2}
+    LDG.E.64.CONSTANT R26, desc[UR42][R124.64] {S4 W3}
+    hyb_lm_no_pf0:
+    // Block 1 (low=R40..47, nib=R60..63 -> R96..111 ping-pong! ZERO B0 wait!)
+    LOP3.LUT R71, R60, 0x87878787, RZ, 0xc0, !PT {S1 Y W- R- B4}
+    LOP3.LUT R72, R61, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R73, R62, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R74, R63, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    SHF.R.W.U32 R60, R60, 0x4, R60 {S1 Y}
+    IMAD.IADD R71, R70, 0x1, R71 {S1 Y}
+    SHF.R.W.U32 R61, R61, 0x4, R61 {S1 Y}
+    IMAD.IADD R72, R70, 0x1, R72 {S1 Y}
+    SHF.R.W.U32 R62, R62, 0x4, R62 {S1 Y}
+    IMAD.IADD R73, R70, 0x1, R73 {S1 Y}
+    LOP3.LUT R75, R60, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    IMAD.IADD R74, R70, 0x1, R74 {S1 Y}
+    SHF.R.W.U32 R63, R63, 0x4, R63 {S2 Y}
+    LOP3.LUT R76, R61, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R77, R62, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R78, R63, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    PRMT R96, R40, 0x5140, R71 {S1 Y}
+    IMAD.IADD R75, R69, 0x1, R75 {S1 Y}
+    PRMT R97, R40, 0x7362, R71 {S1 Y}
+    PRMT R98, R41, 0x5140, R72 {S1 Y}
+    IMAD.IADD R76, R69, 0x1, R76 {S1 Y}
+    PRMT R99, R41, 0x7362, R72 {S1 Y}
+    PRMT R104, R44, 0x5140, R73 {S1 Y}
+    IMAD.IADD R77, R69, 0x1, R77 {S1 Y}
+    PRMT R105, R44, 0x7362, R73 {S1 Y}
+    PRMT R106, R45, 0x5140, R74 {S1 Y}
+    IMAD.IADD R78, R69, 0x1, R78 {S1 Y}
+    PRMT R107, R45, 0x7362, R74 {S1 Y}
+    PRMT R100, R42, 0x5140, R75 {S1 Y}
+    PRMT R101, R42, 0x7362, R75 {S1 Y}
+    PRMT R102, R43, 0x5140, R76 {S1 Y}
+    PRMT R103, R43, 0x7362, R76 {S1 Y}
+    PRMT R108, R46, 0x5140, R77 {S1 Y}
+    PRMT R109, R46, 0x7362, R77 {S1 Y}
+    PRMT R110, R47, 0x5140, R78 {S1 Y}
+    PRMT R111, R47, 0x7362, R78 {S5 Y}
+    STTM.x16 tmem[UR54+0x10], R96 {S1 W- R5 B-}
+    // Block 2 (low=R48..55, nib=R64..67 -> R80..95)
+    LOP3.LUT R71, R64, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R72, R65, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R73, R66, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R74, R67, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    SHF.R.W.U32 R64, R64, 0x4, R64 {S1 Y}
+    IMAD.IADD R71, R70, 0x1, R71 {S1 Y}
+    SHF.R.W.U32 R65, R65, 0x4, R65 {S1 Y}
+    IMAD.IADD R72, R70, 0x1, R72 {S1 Y}
+    SHF.R.W.U32 R66, R66, 0x4, R66 {S1 Y}
+    IMAD.IADD R73, R70, 0x1, R73 {S1 Y}
+    LOP3.LUT R75, R64, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    IMAD.IADD R74, R70, 0x1, R74 {S1 Y}
+    SHF.R.W.U32 R67, R67, 0x4, R67 {S2 Y}
+    LOP3.LUT R76, R65, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R77, R66, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R78, R67, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    PRMT R80, R48, 0x5140, R71 {S1 Y W- R- B0}
+    IMAD.IADD R75, R69, 0x1, R75 {S1 Y}
+    PRMT R81, R48, 0x7362, R71 {S1 Y}
+    PRMT R82, R49, 0x5140, R72 {S1 Y}
+    IMAD.IADD R76, R69, 0x1, R76 {S1 Y}
+    PRMT R83, R49, 0x7362, R72 {S1 Y}
+    PRMT R88, R52, 0x5140, R73 {S1 Y}
+    IMAD.IADD R77, R69, 0x1, R77 {S1 Y}
+    PRMT R89, R52, 0x7362, R73 {S1 Y}
+    PRMT R90, R53, 0x5140, R74 {S1 Y}
+    IMAD.IADD R78, R69, 0x1, R78 {S1 Y}
+    PRMT R91, R53, 0x7362, R74 {S1 Y}
+    PRMT R84, R50, 0x5140, R75 {S1 Y}
+    PRMT R85, R50, 0x7362, R75 {S1 Y}
+    PRMT R86, R51, 0x5140, R76 {S1 Y}
+    PRMT R87, R51, 0x7362, R76 {S1 Y}
+    PRMT R92, R54, 0x5140, R77 {S1 Y}
+    PRMT R93, R54, 0x7362, R77 {S1 Y}
+    PRMT R94, R55, 0x5140, R78 {S1 Y}
+    PRMT R95, R55, 0x7362, R78 {S5 Y W- R- B5}
+    STTM.x16 tmem[UR54+0x20], R80 {S1 W- R0 B-}
+    // Cur Blocks 1+2 (R40..55, R60..67) are dead! Prefetch next Blocks 1+2 (W4, ptrs already bumped!)
+    UISETP.GT.U32.AND UP0, UPT, UR58, 0x1, UPT
+    BRA.U !UP0, hyb_lm_no_pf12
+    LDG.E.NA.EFL2.LTC256B.256.CONSTANT R44, R40, desc[UR44][R22.64+0x1800] {S4 W4 R- B-}
+    LDG.E.NA.EFL2.LTC256B.256.CONSTANT R52, R48, desc[UR44][R22.64+0x3000] {S4 W4}
+    LDG.E.NA.LTC256B.128.CONSTANT R60, desc[UR44][R24.64+0x2800] {S4 W4}
+    LDG.E.NA.LTC256B.128.CONSTANT R64, desc[UR44][R24.64+0x4000] {S1 W4}
+    hyb_lm_no_pf12:
+    BRA.U UP3, hyb_lm_patch_escapes_cold
+    FENCE.VIEW.ASYNC.T {S2 W5 R- B-}
+    hyb_lm_signal_af:
+    @P4 SYNCS.ARRIVE.TRANS64.A1T0 RZ, [UR34], RZ {S1 W- R0 B5}
+    UIADD3 UR59, UPT, UPT, UR59, 0x1, URZ
+    UIADD3 UR58, UPT, UPT, UR58, -0x1, URZ
+    UISETP.NE.U32.AND UP0, UPT, UR58, URZ, UPT
+    BRA.U UP0, hyb_lm_pipe_loop
+    BRA.U pp_tq_dequeue {S5 W- R- B0,1,2,3,4,5}
+
+    hyb_lm_patch_escapes_cold:
+    FENCE.VIEW.ASYNC.T {S2 W5 R- B0}
+    UISETP.GT.U32.AND UP0, UPT, UR36, 0x1, UPT
+    UMOV UR37, URZ
+    BRA.U UP0, hyb_lm_esc_batch_setup
+    @P4 R2UR UR38, R28 {S13 Y W- R- B1}
+    ULOP3.LUT UP0, URZ, UR38, 0x1, URZ, 0xc0, !UPT
+    USHF.R.U32.HI UR40, URZ, 0x4, UR38
+    ULOP3.LUT UR40, UR40, 0x3c, URZ, 0xc0, !UPT
+    USHF.R.U32.HI UR41, URZ, 0x1, UR38
+    ULOP3.LUT UR33, UR41, 0x3, URZ, 0xc0, !UPT
+    ULOP3.LUT UR40, UR40, UR33, URZ, 0xfc, !UPT
+    UIADD3 UR40, UPT, UPT, UR40, UR54, URZ
+    ULOP3.LUT UR41, UR41, 0x1c, URZ, 0xc0, !UPT
+    USHF.R.U32.HI UR33, URZ, 0xc, UR38
+    ULOP3.LUT UR33, UR33, 0x3, URZ, 0xc0, !UPT
+    ULOP3.LUT UR41, UR41, UR33, URZ, 0xfc, !UPT
+    ISETP.EQ.U32.AND P0, PT, R17, UR41, PT
+    USHF.R.U32.HI UR33, URZ, 0x10, UR38
+    MOV R76, UR33
+    UMOV UR33, 0x3254
+    @UP0 UMOV UR33, 0x5410
+    LDTM R75, tmem[UR40] {S2 W0 R- B5}
+    @P0 PRMT R75, R75, UR33, R76 {S5 W- R- B0}
+    STTM tmem[UR40], R75 {S2 W- R0 B-}
+    FENCE.VIEW.ASYNC.T {S3 W5 R- B0}
+    BRA.U hyb_lm_signal_af
+    hyb_lm_esc_batch_setup:
+    SHF.R.U32.HI R77, RZ, 0x4, R28.reuse {S2 W- R- B1}
+    SHF.R.U32.HI R73, RZ, 0x1, R28.reuse
+    SHF.R.U32.HI R74, RZ, 0x6, R28.reuse
+    SHF.L.U32    R75, R28.reuse, 0xb, RZ
+    LOP3.LUT     R77, R77, 0x3c, RZ, 0xc0, !PT
+    LOP3.LUT     R76, R73.reuse, 0x3, RZ, 0xc0, !PT
+    LOP3.LUT     R73, R73, 0x1c, RZ, 0xc0, !PT
+    LOP3.LUT     R74, R74, 0xc0, RZ, 0xc0, !PT
+    LOP3.LUT     R75, R75, 0x800, RZ, 0xc0, !PT
+    LOP3.LUT     R77, R77, R76, R75, 0xfe, !PT
+    SHF.L.U32    R73, R73, 0x6, RZ
+    LOP3.LUT     R28, R28, 0xffff0000, RZ, 0xc0, !PT
+    LOP3.LUT     R73, R73, R74, R77, 0xfe, !PT
+    LOP3.LUT     R28, R28, R73, RZ, 0xfc, !PT
+    UIADD3 UR53, UPT, UPT, UR36, URZ, URZ
+    UISETP.GT.U32.AND UP0, UPT, UR53, 0x20, UPT
+    @UP0 UMOV UR53, 0x20
+    UMOV UR48, URZ
+    UMOV UR49, URZ
+    MOV R73, UR37
+    SHFL.IDX PT, R74, R28, R73, 0x1f {S2 W1 R- B-}
+    R2UR UR38, R74 {S13 Y W- R- B1}
+    hyb_lm_esc_inner_loop:
+    UIADD3 UR37, UPT, UPT, UR37, 0x1, URZ
+    UISETP.LT.U32.AND UP5, UPT, UR37, UR53, UPT
+    ULOP3.LUT UR40, UR38, 0x3f, URZ, 0xc0, !UPT
+    USHF.R.U32.HI UR41, URZ, 0x6, UR38
+    ULOP3.LUT UR41, UR41, 0x1f, URZ, 0xc0, !UPT
+    ULOP3.LUT UP0, URZ, UR38, 0x800, URZ, 0xc0, !UPT
+    USHF.R.U32.HI UR33, URZ, 0x10, UR38
+    MOV R73, UR37
+    UISETP.GE.U32.AND UP1, UPT, UR40, 0x20, UPT
+    UBMSK.W UR39, UR40, 0x1
+    USEL UR50, UR49, UR48, UP1
+    ULOP3.LUT UP6, URZ, UR50, UR39, URZ, 0xc0, !UPT
+    UIADD3 UR40, UPT, UPT, UR40, UR54, URZ
+    ISETP.EQ.U32.AND P0, PT, R17, UR41, PT
+    MOV R76, UR33
+    UMOV UR33, 0x3254
+    @UP0 UMOV UR33, 0x5410
+    SHFL.IDX PT, R74, R28, R73, 0x1f {S2 W1 R- B-}
+    BRA.U !UP6, hyb_lm_esc_no_fence
+    FENCE.VIEW.ASYNC.T {S2 W5 R- B-}
+    UMOV UR48, URZ
+    UMOV UR49, URZ
+    hyb_lm_esc_no_fence:
+    LDTM R75, tmem[UR40] {S1 W0 R- B0,5}
+    @!UP1 ULOP3.LUT UR48, UR48, UR39, URZ, 0xfc, !UPT
+    @UP1  ULOP3.LUT UR49, UR49, UR39, URZ, 0xfc, !UPT
+    R2UR UR38, R74 {S2 W- R- B1}
+    @P0 PRMT R75, R75, UR33, R76 {S5 W- R- B0}
+    STTM tmem[UR40], R75 {S1 W- R0 B-}
+    BRA.U UP5, hyb_lm_esc_inner_loop
+    FENCE.VIEW.ASYNC.T {S2 W5 R- B0}
+    UISETP.LE.U32.AND UP0, UPT, UR36, 0x20, UPT
+    BRA.U UP0, hyb_lm_signal_af
+    UIADD3 UR36, UPT, UPT, UR36, -0x20, URZ
+    UIADD3 UR35, UPT, UPT, UR35, 0x20, URZ
+    IADD3 R70, R17, UR35, RZ
+    ISETP.LT.U32.AND P0, PT, R17, UR36, PT
+    IMAD.WIDE.U32 R70, R70, 0x4, R122
+    @P0 LDG.E R28, desc[UR42][R70.64] {S1 W1 R- B-}
+    UMOV UR37, URZ
+    BRA.U hyb_lm_esc_batch_setup
+
+
+    hyb_emb_f8_decode:
+    USHF.L.U32 UR50, UR24, 0x3, URZ                     // side * 8 (hoisted ahead of LDCU!)
+    UIMAD UR45, UR24, -0x6230, UR38                     // local_tok
+    USHF.R.U32.HI UR46, URZ, 0x4, UR45                  // tile = local_tok >> 4
+    ULOP3.LUT UR45, UR45, 0xf, URZ, 0xc0, !UPT          // row = local_tok & 15
+    USHF.R.U32.HI UR56, URZ, 0x2, UR45                  // wq = row >> 2
+    ULOP3.LUT UR57, UR45, 0x3, URZ, 0xc0, !UPT          // r4 = row & 3
+    LDCU.64 UR38, c[0x0][UR50+0x3f8]                    // em_own (LM-only!)
+    LDCU.64 UR48, c[0x0][UR50+0x390]                    // lm_own (F8C12!)
+    UIMAD.WIDE.U32 UR48, UR46, 0x4800, UR48             // &lm_own[tile] (18 KiB stride!)
+    UIMAD.WIDE.U32 UR50, UR5, 0x20, UR38                // UR50:51 = esc_pool_own
+    USHF.L.U32 UR36, UR46, 0x5, URZ
+    ULEA UR36, UR56, UR36, 0x3                          // tile * 32 + wq * 8
+    MOV R24, UR36
+    IADD3 R24, P0, PT, R24, UR38, RZ
+    IADD3.X R25, PT, PT, RZ, UR39, RZ, P0, !PT
+    LDG.E.64 R72, [R24.64]                              // {esc_off, (hb << 24) | esc_cnt}
+    // Overlap all 6 lm_own LDG.E.64s (R74..R85) with em_own RTT (0x1800 stride/block!)
+    USHF.L.U32 UR58, UR56, 0x5, URZ                     // wq * 32
+    SHF.R.U32.HI R35, RZ, 0x4, R17                      // wave0 = lane >> 4
+    LOP3.LUT R37, R17, 0x8, RZ, 0xc0, !PT
+    SHF.R.U32.HI R37, RZ, 0x3, R37                      // invariant half = (lane >> 3) & 1
+    LOP3.LUT R36, R17, 0x7, RZ, 0xc0, !PT               // j = lane & 7
+    SHF.L.U32 R38, R36, 0x2, RZ
+    IADD3 R39, R38, UR58, RZ
+    IADD3 R39, R39, UR57, RZ
+    SHF.L.U32 R41, R39, 0x5, RZ
+    LOP3.LUT R42, R35, 0x1, RZ, 0xc0, !PT
+    SHF.L.U32 R43, R42, 0x4, RZ
+    SHF.L.U32 R44, R37, 0x3, RZ
+    IADD3 R41, R41, R43, RZ
+    IADD3 R41, R41, R44, RZ
+    SHF.L.U32 R45, R39, 0x4, RZ
+    SHF.L.U32 R46, R42, 0x3, RZ
+    IADD3 R45, R45, R46, RZ
+    IADD3 R45, R45, 0x1000, RZ
+    IADD3 R64, P3, PT, R41, UR48, RZ
+    IADD3.X R65, PT, PT, RZ, UR49, RZ, P3, !PT
+    IADD3 R66, P3, PT, R45, UR48, RZ
+    IADD3.X R67, PT, PT, RZ, UR49, RZ, P3, !PT
+    LDG.E.64 R74, [R64.64]                              // low iter 0
+    LDG.E.64 R76, [R64.64+0x1800]                       // low iter 1
+    LDG.E.64 R78, [R64.64+0x3000]                       // low iter 2
+    LDG.E.64 R80, [R66.64]                              // nib iter 0
+    LDG.E.64 R82, [R66.64+0x1800]                       // nib iter 1
+    LDG.E.64 R84, [R66.64+0x3000]                       // nib iter 2
+    R2UR UR60, R72                                      // esc_off
+    R2UR UR61, R73                                      // (hb << 24) | esc_cnt
+    USHF.R.U32.HI UR38, URZ, 0x18, UR61
+    UIMAD UR38, UR38, 0x01010101, URZ                   // UR38 = hb4
+    // Decode 96 groups of 8 BF16 (K=768, group_waves=2) -> smem + 0x0800 (mha_merge, idle at STEP_END).
+    MOV R33, R17
+    hyb_emb_decode_loop:
+    ISETP.LT.U32.AND P1, PT, R33, 0x60, PT
+    MOV R40, R74
+    MOV R41, R75
+    MOV R42, R80
+    MOV R43, R81
+    SHF.R.W.U32 R48, R42, 0x4, R42
+    SHF.R.W.U32 R49, R43, 0x4, R43
+    ISETP.NE.U32.AND P3, PT, R37, RZ, PT
+    SEL R50, R48, R42, P3
+    SEL R51, R49, R43, P3
+    MOV R52, UR38
+    LOP3.LUT R50, R50, 0x87878787, RZ, 0xc0, !PT
+    LOP3.LUT R51, R51, 0x87878787, RZ, 0xc0, !PT
+    IADD3 R50, R50, R52, RZ
+    IADD3 R51, R51, R52, RZ
+    PRMT R44, R40.reuse, 0x5140, R50.reuse
+    PRMT R45, R40, 0x7362, R50
+    PRMT R46, R41.reuse, 0x5140, R51.reuse
+    PRMT R47, R41, 0x7362, R51
+    SHF.L.U32 R38, R33, 0x4, RZ
+    @P1 STS.128 [R38+UR16+0x0800], R44
+    MOV R74, R76
+    MOV R75, R77
+    MOV R76, R78
+    MOV R77, R79
+    MOV R80, R82
+    MOV R81, R83
+    MOV R82, R84
+    MOV R83, R85
+    IADD3 R33, R33, 0x20, RZ
+    ISETP.LT.U32.AND P0, PT, R33, 0x60, PT
+    @P0 BRA.U.ANY hyb_emb_decode_loop
+    ULOP3.LUT UR37, UR61, 0xffffff, URZ, 0xc0, !UPT
+    UIADD3 UR38, UPT, UPT, UR16, 0x0800, URZ
+    MOV R33, R17
+    hyb_emb_esc_loop:
+    ISETP.LT.U32.AND P0, PT, R33, UR37, PT
+    VOTEU.ANY UP1, P0
+    BRA.U !UP1, hyb_emb_esc_done
+    IADD3 R34, R33, UR60, RZ
+    MOV R64, UR50
+    MOV R65, UR51
+    IMAD.WIDE.U32 R64, R34, 0x4, R64
+    @P0 LDG.E R35, [R64.64]
+    SHF.R.U32.HI R36, RZ, 0xc, R35
+    LOP3.LUT R36, R36, 0x3, RZ, 0xc0, !PT
+    ISETP.EQ.U32.AND P2, PT, R36, UR57, P0
+    LOP3.LUT R37, R35, 0xfff, RZ, 0xc0, !PT
+    SHF.R.U32.HI R38, RZ, 0x10, R35
+    SHF.L.U32 R37, R37, 0x1, RZ
+    IADD3 R37, R37, UR38, RZ
+    @P2 STS.U16 [R37], R38
+    IADD3 R33, R33, 0x20, RZ
+    BRA.U hyb_emb_esc_loop
+    hyb_emb_esc_done:
+    BRA.U hyb_emb_ret
   }
 }
