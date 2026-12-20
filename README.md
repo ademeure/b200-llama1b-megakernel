@@ -6,11 +6,11 @@ Standalone runtime, **`RESULTS.md`-comparable benchmark & FP64 numerical fidelit
 |---|---|---|---:|---:|---|---|
 | **Llama-3.2-1B** | `bf16` | `kernels/bf16.cubin` | **1,629** / 1,645 | 16.00 | N=2 Megatron-TP | **3,018.7 tok/s** (331.3 µs, **7.46 TB/s** raw) |
 | **Llama-3.2-1B** | `f8c12` | `kernels/f8c12.cubin` | **2,024** / 2,040 | 12.02 | N=2 Megatron-TP + F8C12 | **3,779.0 tok/s** (264.6 µs, **9.34 TB/s** eq. / **7.02 TB/s** raw) |
-| **GPT-2 XL (1.5B)** | `bf16` | `kernels/gpt2_xl_bf16.cubin` | **2,760** / 2,775 | 16.00 | N=2 Megatron-TP (`832/768`, `cl=4`, `pf=1024`) | **2,068.7 tok/s** `c32_s16` (**6.434 TB/s** eq. / **6.330 TB/s** NCU) |
-| **GPT-2 XL (1.5B)** | `f8c12` | `kernels/gpt2_xl_f8c12.cubin` | **3,268** / 3,283 | 12.02 | N=2 TP + F8C12 + adaptive `pf=1024/1` (`cl=4`) | **2,155.1 tok/s** `c32_s16` (**6.702 TB/s** eq. / **4.999 TB/s** NCU) |
-| **GPT-2 (124M)** | `bf16` | `kernels/gpt2_124m_bf16.cubin` | **2,262** / 2,277 | 16.00 | 2-Die PP, 3-Tier Zero-DRAM Layers (`cl=2`) | **9,010.4 tok/s** `c32_s16` (`110.98 µs`, **2.226 TB/s** eq.) |
-| **GPT-2 (124M)** | `lm_f8` | `kernels/gpt2_124m_lm_f8.cubin` | **2,585** / 2,600 | 14.76 | 2-Die PP, Selective LM-Only F8C12 (`cl=2`) | **8,983.9 tok/s** `c32_s16` (**−21.5%** DRAM vs `bf16`) |
-| **GPT-2 (124M)** | `f8c12` | `kernels/gpt2_124m_f8c12.cubin` | **2,874** / 2,889 | 12.02 | 2-Die PP, Policy L `p_tier=21` + `cap=56` (`cl=2`) | **10,036.7 tok/s** `c32_s16` (`99.63 µs`, **−47.2%** DRAM) |
+| **GPT-2 XL (1.5B)** | `bf16` | `kernels/gpt2_xl_bf16.cubin` | **2,546** / 2,561 | 16.00 | N=2 Megatron-TP (`832/768`, `cl=4`, `pf=1024`) | **2,072.2 tok/s** `c32_s16` (**6.445 TB/s** eq. / **6.330 TB/s** prior NCU) |
+| **GPT-2 XL (1.5B)** | `f8c12` | `kernels/gpt2_xl_f8c12.cubin` | **3,054** / 3,069 | 12.02 | N=2 TP + F8C12 + adaptive `pf=1024/1` (`cl=4`) | **2,179.7 tok/s** `c32_s16` (**6.779 TB/s** eq. / **4.999 TB/s** NCU) |
+| **GPT-2 (124M)** | `bf16` | `kernels/gpt2_124m_bf16.cubin` | **2,211** / 2,226 | 16.00 | 2-Die PP, 3-Tier Zero-DRAM Layers (`cl=2`) | **9,076.5 tok/s** `c32_s16` (`110.17 µs`, **2.243 TB/s** eq.) |
+| **GPT-2 (124M)** | `lm_f8` | `kernels/gpt2_124m_lm_f8.cubin` | **2,534** / 2,549 | 14.76 | 2-Die PP, Selective LM-Only F8C12 (`cl=2`) | **8,845.8 tok/s** `c32_s48` (**−21.5%** DRAM vs `bf16`) |
+| **GPT-2 (124M)** | `f8c12` | `kernels/gpt2_124m_f8c12.cubin` | **2,793** / 2,808 | 12.02 | 2-Die PP, Policy L `p_tier=21` + `cap=56` (`cl=2`) | **10,089.6 tok/s** `c32_s48` (`99.11 µs`, **−47.2%** DRAM) |
 
 *(*Paired `8×3` `RESULTS.md` study numbers below are from the earlier baseline build; latest promoted `cl=4` / `cl=2` same-GPU `5w+10t` sweeps, `chat.py --verify`, and single-pass NCU profiles on **Dual-Die Single-GPU (1× NVIDIA B200)** are in the NCU and Multi-Context Scaling sections below.)*
 
@@ -71,7 +71,7 @@ Baselines: exact unmodified [`msaroufim` Graphs + PDL](baseline_msaroufim/) (`2f
 
 ### 2. GPT-2 XL 1.5B (`3,109,990,400` BF16 B — Baseline Pre-Pass-8F `cl=2` Paired Study)
 
-Original `openai-community/gpt2-xl` (48L, H=1600, FFN=6400, 25Q/25KV MHA, `hd=64`, tied `wte` padded `50,257 → 50,272`, learned `wpe` `max_ctx=1024`, deferred-scalar 1-pass FP32 LayerNorm, `gelu_new` via `MUFU.TANH`, Local-First `832/768` N=2 Megatron-TP with **0.00% HBM padding**). The 8×3 paired study below was measured on the baseline `cl=2` build (2,765 / 3,159 active insns); the promoted Pass 10D `cl=4` Static-W14 build (2,759 / 3,182 active insns) is profiled in the NCU & Multi-Context sections below.
+Original `openai-community/gpt2-xl` (48L, H=1600, FFN=6400, 25Q/25KV MHA, `hd=64`, tied `wte` padded `50,257 → 50,272`, learned `wpe` `max_ctx=1024`, deferred-scalar 1-pass FP32 LayerNorm, `gelu_new` via `MUFU.TANH`, Local-First `832/768` N=2 Megatron-TP with **0.00% HBM padding**). The 8×3 paired study below was measured on the baseline `cl=2` build (2,765 / 3,159 active insns); the latest polished `cl=4` Static-W14 build (2,546 / 3,054 active insns, 100%-commented pure SASS) is shown in the Multi-Context Scaling table below.
 
 #### Throughput & Binary Size (8 Validation Prompts × 3 Fresh Processes, 1× B200)
 
@@ -104,7 +104,7 @@ Original `openai-community/gpt2-xl` (48L, H=1600, FFN=6400, 25Q/25KV MHA, `hd=64
 
 ### 3. GPT-2 124M (`247,087,104` BF16 B — Baseline Pre-Pass-8F–8P Paired Study)
 
-Original `openai-community/gpt2` (12L, H=768, FFN=3072, 12Q/12KV MHA, `hd=64`, tied `wte` padded `50,257 → 50,272`, learned `wpe` `max_ctx=1024`). Because all 12 layers total only `169.87 MB` BF16 (and the entire model compresses to `185.73 MB` under F8C12), these kernels switch from N=2 Megatron-TP to **2-Die Pipeline Parallelism** (Die 0 = L0..5 + LM half 0, Die 1 = L6..11 + LM half 1, `ZERO` TMA, `ZERO` W13 engine, `ZERO` cross-die AllReduces) and pin weights across TMEM / SMEM / RF / persisting L2. The 8×3 paired study below was measured on the baseline `cl=1` build (1,986 / 2,299 / 2,365 active insns); the promoted Pass 9 `cl=2` cooperative-W15 `bf16` / `lm_f8` and `cl=1` `f8c12` builds (2,261 / 2,570 / 2,492 active insns) are profiled in the NCU & Multi-Context sections below.
+Original `openai-community/gpt2` (12L, H=768, FFN=3072, 12Q/12KV MHA, `hd=64`, tied `wte` padded `50,257 → 50,272`, learned `wpe` `max_ctx=1024`). Because all 12 layers total only `169.87 MB` BF16 (and the entire model compresses to `185.73 MB` under F8C12), these kernels switch from N=2 Megatron-TP to **2-Die Pipeline Parallelism** (Die 0 = L0..5 + LM half 0, Die 1 = L6..11 + LM half 1, `ZERO` TMA, `ZERO` W13 engine, `ZERO` cross-die AllReduces) and pin weights across TMEM / SMEM / RF / persisting L2. The 8×3 paired study below was measured on the baseline `cl=1` build (1,986 / 2,299 / 2,365 active insns); the latest polished `cl=2` cooperative-W15 builds (2,211 / 2,534 / 2,793 active insns, 100%-commented pure SASS) are shown in the Multi-Context Scaling table below.
 
 #### Throughput & Binary Size (8 Validation Prompts × 3 Fresh Processes, 1× B200)
 
@@ -154,21 +154,21 @@ Measured directly on a **Dual-Die Single-GPU (1× NVIDIA B200)** with single-pas
 
 *(*For `gpt2_xl_bf16` `HEAD`, Equiv. Raw TB/s uses the earlier `HEAD` NCU sweep; `gpt2_xl_f8c12` and all three 124M rows are fresh single-pass NCU measurements on the promoted cubins.)*
 
-## Multi-Context Scaling (Dual-Die Single-GPU 1× NVIDIA B200, `78/70` SKU, Promoted Defaults, `5w+10t`)
+## Multi-Context Scaling (Dual-Die Single-GPU 1× NVIDIA B200, Polished Builds, `5w+10t`)
 
-| Model / Context | `bf16` (µs/tok · tok/s · Eq. Raw TB/s) | `lm_f8` (µs/tok · tok/s · Eq. Raw TB/s) | `f8c12` (µs/tok · tok/s · Eq. Raw TB/s) |
+| Model / Context (SKU) | `bf16` (µs/tok · tok/s · Eq. Raw TB/s) | `lm_f8` (µs/tok · tok/s · Eq. Raw TB/s) | `f8c12` (µs/tok · tok/s · Eq. Raw TB/s) |
 |---|---|---|---|
-| **GPT-2 XL `c32_s16`** | `483.40` · `2,068.7` · `6.434` | — | **`464.01` · `2,155.1` · `6.702`** (`−19.4 µs`) |
-| **GPT-2 XL `c32_s127`** | `493.19` · `2,027.6` · `6.306` | — | **`466.61` · `2,143.1` · `6.665`** (`−26.6 µs`) |
-| **GPT-2 XL `c512_s16`** | `538.14` · `1,858.3` · `5.779` | — | **`525.20` · `1,904.1` · `5.922`** (`−12.9 µs`) |
-| **GPT-2 XL `c896_s127`** | `587.82` · `1,701.2` · `5.291` | — | **`541.68` · `1,846.1` · `5.741`** (`−46.1 µs`) |
-| **GPT-2 124M `c32_s16`** | `110.98` · `9,010.4` · `2.226` | `111.31` · `8,983.9` · `2.220` | **`99.63` · `10,036.7` · `2.480`** (`−11.4 µs`) |
-| **GPT-2 124M `c32_s48`** | `112.04` · `8,925.0` · `2.205` | `112.20` · `8,912.7` · `2.202` | **`99.71` · `10,029.2` · `2.478`** (`−12.3 µs`) |
-| **GPT-2 124M `c32_s127`** | `117.46` · `8,513.2` · `2.103` | `116.78` · `8,563.0` · `2.116` | **`103.67` · `9,646.0` · `2.383`** (`−13.8 µs`) |
-| **GPT-2 124M `c512_s16`** | `135.68` · `7,370.4` · `1.821` | `137.67` · `7,264.0` · `1.795` | **`127.08` · `7,868.9` · `1.944`** (`−8.6 µs`) |
-| **GPT-2 124M `c896_s127`** | `142.49` · `7,018.3` · `1.734` | `142.91` · `6,997.3` · `1.729` | **`132.37` · `7,554.6` · `1.867`** (`−10.1 µs`) |
+| **GPT-2 XL `c32_s16`** (`78/70`*) | `482.58` · `2,072.2` · `6.445` | — | **`458.78` · `2,179.7` · `6.779`** (`76/72`) |
+| **GPT-2 XL `c32_s127`** (`76/72`) | `495.49` · `2,018.2` · `6.277` | — | **`463.95` · `2,155.4` · `6.703`** (`−31.5 µs`) |
+| **GPT-2 XL `c512_s16`** (`78/70`*) | `538.12` · `1,858.3` · `5.779` | — | **`521.72` · `1,916.7` · `5.961`** (`76/72`) |
+| **GPT-2 XL `c896_s127`** (`78/70`*) | `583.56` · `1,713.6` · `5.329` | — | **`539.00` · `1,855.3` · `5.770`** (`76/72`) |
+| **GPT-2 124M `c32_s16`** (`76/72`) | `110.17` · `9,076.5` · `2.243` | `113.35` · `8,822.1` · `2.180` | **`99.64` · `10,036.5` · `2.480`** (`−10.5 µs`) |
+| **GPT-2 124M `c32_s48`** (`76/72`) | `110.59` · `9,042.1` · `2.234` | `113.05` · `8,845.8` · `2.186` | **`99.11` · `10,089.6` · `2.493`** (`−11.5 µs`) |
+| **GPT-2 124M `c32_s127`** (`76/72`) | `115.23` · `8,678.0` · `2.144` | `116.29` · `8,599.4` · `2.125` | **`102.54` · `9,752.3` · `2.410`** (`−12.7 µs`) |
+| **GPT-2 124M `c512_s16`** (`76/72`) | `136.23` · `7,340.8` · `1.814` | `140.83` · `7,100.8` · `1.755` | **`127.20` · `7,861.4` · `1.942`** (`−9.0 µs`) |
+| **GPT-2 124M `c896_s127`** (`76/72`) | `140.67` · `7,108.9` · `1.757` | `141.80` · `7,052.3` · `1.743` | **`130.63` · `7,654.9` · `1.891`** (`−10.0 µs`) |
 
-*(Both `124m` and `xl` rows are measured on the same-GPU `78/70` SKU with **`diff = 0.0` vs `bf16`** on every shape (`lm_f8` and `f8c12` are 100% lossless!). `gpt2_124m_f8c12` breaks **10,000 tok/s** on both `c32_s16` (`10,036.7 tok/s`) and `c32_s48` (`10,029.2 tok/s`) and beats `bf16` on all 5 shapes. `gpt2_xl_f8c12` beats `gpt2_xl_bf16` on all 4 shapes (by `−12.9` to `−46.1 µs`). End-to-end `chat.py --verify` (`"The moon orbits Earth because"`, 33 tokens): `gpt2-xl/bf16` `2,048.1 tok/s` (`33/33` vs HF BF16), `gpt2-xl/f8c12` **`2,167.4 tok/s`** (`33/33` vs HF BF16, `eq_bf16=True`); `gpt2/bf16` `8,793.2 tok/s`, `gpt2/lm_f8` `8,918.2 tok/s`, `gpt2/f8c12` **`9,570.7 tok/s`** (all 3 identical, `eq_bf16=True`, `8/33` vs HF BF16 on this BF16 tie prompt).)*
+*(All 5 polished builds pass **`diff = 0.0` vs `bf16`** on every shape (`lm_f8` and `f8c12` are 100% lossless!) and strip `-611` dead `[PROF]`/`[DIAG]`/`[CLK]` & canonicalize SASS instructions plus `-269` LOC from `gpt2_runtime.py`. All `Eq. Raw TB/s` values above measure BF16-equivalent throughput; see the NCU table above for Actual NCU DRAM TB/s on **Dual-Die Single-GPU (1× NVIDIA B200)**. `76/72` rows were measured together in one container; \*`XL bf16` `c32_s16`/`c512_s16`/`c896_s127` rows are from the same-GPU `78/70` A/B where polished `gpt2_xl_bf16` beat pre-polish `HEAD` by `−14.61 µs` / `−9.85 µs` / `−32.07 µs` (`497.19 → 482.58`, `547.97 → 538.12`, `615.63 → 583.56 µs`). `gpt2_124m_f8c12` reaches **`10,089.6 tok/s`** at `c32_s48` (`99.11 µs`) and **`10,036.5 tok/s`** at `c32_s16` (`99.64 µs`). Prior end-to-end `chat.py --verify` (`"The moon orbits Earth because"`, 33 tokens): `gpt2-xl/bf16` `2,048.1 tok/s` (`33/33` vs HF BF16), `gpt2-xl/f8c12` **`2,167.4 tok/s`** (`33/33`, `eq_bf16=True`); `gpt2/bf16` `8,793.2 tok/s`, `gpt2/lm_f8` `8,918.2 tok/s`, `gpt2/f8c12` **`9,570.7 tok/s`** (all 3 identical, `eq_bf16=True`, `8/33` vs HF BF16 on this BF16 tie prompt).)*
 
 ---
 

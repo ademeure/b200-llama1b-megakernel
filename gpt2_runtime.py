@@ -1,14 +1,13 @@
 """CUDA Driver API runtime for the 5 GPT-2 pure-SASS B200 decode megakernels.
 
 Reuses `DieBuffer`, `encode_tma_2d`, and `detect_b200_topology` from `runtime.py`, and adds
-optional CUDA 13.4+ persisting-L2 window setup for GPT-2 124M zero-DRAM residency.
+optional persisting-L2 window setup for GPT-2 124M zero-DRAM residency.
 """
 
 from __future__ import annotations
 
 import ctypes
 import hashlib
-import math
 import time
 from pathlib import Path
 from typing import Any
@@ -26,11 +25,13 @@ from runtime import (
     CU_MEM_ALLOCATION_TYPE_PINNED,
     CU_MEM_LOCATION_TYPE_DEVICE,
     CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN,
+    CU_MEMORYTYPE_DEVICE,
+    CU_MEMORYTYPE_HOST,
     CU_POINTER_ATTRIBUTE_LOCALITY_DOMAIN_ORDINAL,
     CU_TENSOR_MAP_DATA_TYPE_UINT8,
     CU_TENSOR_MAP_SWIZZLE_128B,
     CU_TENSOR_MAP_SWIZZLE_NONE,
-    CUlaunchAttribute,
+    CUDA_MEMCPY2D,
     CUlaunchConfig,
     CUmemAccessDesc,
     CUmemAllocationProp,
@@ -62,6 +63,22 @@ S124M_ACT_HEADER_BYTES = 0x1000
 S124M_ACT_SET_STRIDE = 0x30000
 S124M_KV_OFFSET = 0x61000
 
+XL_SMEM_BYTES_BY_ENGINE = {"bf16": 0x30000, "f8c12": 0x30000}  # 192 KiB both (6-slot double-buffered HMMA)
+XL_SMEM_BYTES = 0x30000
+XL_ACT_HEADER_BYTES = 0x1000
+XL_ACT_SET_STRIDE = 0x2E0000
+XL_KV_OFFSET = 0x5D0000
+XL_DEFAULT_PF_WIN = {"bf16": 1024, "f8c12": 1024}
+
+AUX_OFF_KEYS = (
+    "ln_1_w", "ln_1_b", "ln_2_w", "ln_2_b", "ln_f_w", "ln_f_b",
+    "qkv_b", "o_b", "fc_b", "down_b", "wpe", "total_bytes",
+    "ln_w_all",
+    "qkv_cgb_d0", "qkv_cgb_d1",
+    "fc_cgb_d0", "fc_cgb_d1",
+    "lm_cgb_d0", "lm_cgb_d1",
+)
+
 
 class _CUaccessPolicyWindow(ctypes.Structure):
     _fields_ = [
@@ -86,26 +103,173 @@ class _CUlaunchAttributeValueFull(ctypes.Union):
 
 
 class _CUlaunchAttributeFull(ctypes.Structure):
-    _fields_ = [
-        ("id", ctypes.c_int),
-        ("pad", ctypes.c_int),
-        ("value", _CUlaunchAttributeValueFull),
-    ]
+    _fields_ = [("id", ctypes.c_int), ("pad", ctypes.c_int), ("value", _CUlaunchAttributeValueFull)]
 
 
 class _CUlaunchConfigFull(ctypes.Structure):
     _fields_ = [
-        ("gridDimX", ctypes.c_uint32),
-        ("gridDimY", ctypes.c_uint32),
-        ("gridDimZ", ctypes.c_uint32),
-        ("blockDimX", ctypes.c_uint32),
-        ("blockDimY", ctypes.c_uint32),
-        ("blockDimZ", ctypes.c_uint32),
-        ("sharedMemBytes", ctypes.c_uint32),
-        ("hStream", ctypes.c_void_p),
-        ("attrs", ctypes.POINTER(_CUlaunchAttributeFull)),
-        ("numAttrs", ctypes.c_uint32),
+        ("gridDimX", ctypes.c_uint32), ("gridDimY", ctypes.c_uint32), ("gridDimZ", ctypes.c_uint32),
+        ("blockDimX", ctypes.c_uint32), ("blockDimY", ctypes.c_uint32), ("blockDimZ", ctypes.c_uint32),
+        ("sharedMemBytes", ctypes.c_uint32), ("hStream", ctypes.c_void_p),
+        ("attrs", ctypes.POINTER(_CUlaunchAttributeFull)), ("numAttrs", ctypes.c_uint32),
     ]
+
+
+def _make_cluster_attr(attr_id: int, dim_x: int) -> _CUlaunchAttributeFull:
+    attr = _CUlaunchAttributeFull()
+    attr.id = attr_id
+    attr.value.clusterDim.x = dim_x
+    attr.value.clusterDim.y = 1
+    attr.value.clusterDim.z = 1
+    return attr
+
+
+def _detect_dies(allow_unplaced: bool) -> tuple[bytes, bool, dict[str, Any], int | None, int | None]:
+    sm_side_bytes, placed, topo = detect_b200_topology(allow_unplaced=allow_unplaced)
+    dom0, dom1 = (0, 1) if placed else (None, None)
+    if placed and int(topo.get("side0_sms", 0)) < int(topo.get("side1_sms", 0)):
+        dom0, dom1 = 1, 0
+        sm_side_bytes = bytes((b ^ 0x80) if b != 0xFF else 0xFF for b in sm_side_bytes)
+        topo = dict(topo)
+        topo["side0_sms"], topo["side1_sms"] = topo["side1_sms"], topo["side0_sms"]
+        topo["swapped_dies"] = True
+    return sm_side_bytes, placed, topo, dom0, dom1
+
+
+def _alloc_common_buffers(
+    packed: dict[str, Any], engine: str, dom0: int | None, dom1: int | None, sm_side_bytes: bytes
+) -> tuple[DieBuffer | None, DieBuffer | None, DieBuffer, DieBuffer, DieBuffer]:
+    em0_buf = em1_buf = None
+    if engine in ("f8c12", "lm_f8"):
+        em0 = np.ascontiguousarray(packed["em0"])
+        em1 = np.ascontiguousarray(packed["em1"])
+        em0_buf = DieBuffer(em0.nbytes, dom0)
+        em1_buf = DieBuffer(em1.nbytes, dom1)
+        em0_buf.copy_from_numpy(em0)
+        em1_buf.copy_from_numpy(em1)
+    aux_np = np.ascontiguousarray(packed["aux"])
+    aux_buf = DieBuffer(aux_np.nbytes, None)
+    aux_buf.copy_from_numpy(aux_np)
+    aux_offs_arr = np.array([int(packed["meta"]["aux_offsets"][k]) for k in AUX_OFF_KEYS], dtype=np.uint32)
+    aux_offs_buf = DieBuffer(aux_offs_arr.nbytes, None)
+    aux_offs_buf.copy_from_numpy(aux_offs_arr)
+    sm_side_buf = DieBuffer(256, None)
+    sm_side_buf.copy_from_numpy(np.frombuffer(sm_side_bytes, dtype=np.uint8))
+    return em0_buf, em1_buf, aux_buf, aux_offs_buf, sm_side_buf
+
+
+def _load_cubin(
+    cu: Any, cpath: Path, kname: bytes, smem_bytes: int, allow_cluster: bool
+) -> tuple[ctypes.c_void_p, ctypes.c_void_p, str]:
+    cubin_bytes = cpath.read_bytes()
+    mod, fn = ctypes.c_void_p(), ctypes.c_void_p()
+    cu.check(cu.cuModuleLoadData(ctypes.byref(mod), cubin_bytes), f"cuModuleLoadData({cpath.name})")
+    cu.check(cu.cuModuleGetFunction(ctypes.byref(fn), mod, kname), f"cuModuleGetFunction({kname})")
+    cu.check(
+        cu.cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_bytes),
+        "cuFuncSetAttribute(smem)",
+    )
+    if allow_cluster:
+        cu.check(
+            cu.cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1),
+            "cuFuncSetAttribute(cluster)",
+        )
+    return mod, fn, hashlib.sha256(cubin_bytes).hexdigest()
+
+
+def _build_seed_step0_arrays(
+    weights: dict[str, Any], token_id: int, pos: int, hidden: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return canonicalized (+0.0 -> -0.0) `(ln_part[0], h_buf[0], h_scaled[0])` arrays."""
+    h = (weights["wte"][token_id].float() + weights["wpe"][pos].float()).contiguous()
+    h_np = np.ascontiguousarray(h.numpy(), dtype=np.float32)
+    h_u32 = h_np.view(np.uint32).copy()
+    h_u32[h_u32 == 0] = 0x80000000
+    h_sc = (h * weights["layers"][0]["ln_1_w"].float()).to(torch.bfloat16).contiguous()
+    h_sc_u16 = np.ascontiguousarray(h_sc.view(torch.uint16).numpy(), dtype=np.uint16).copy()
+    h_sc_u16[h_sc_u16 == 0] = 0x8000
+    h_16 = h_np.reshape(hidden // 16, 16)
+    lnp = np.empty((hidden // 16, 2), dtype=np.float32)
+    lnp[:, 0] = h_16.sum(axis=1)
+    lnp[:, 1] = (h_16 * h_16).sum(axis=1)
+    lnp_u32 = np.ascontiguousarray(lnp).view(np.uint32).copy()
+    lnp_u32[lnp_u32 == 0] = 0x80000000
+    return lnp_u32, h_u32, h_sc_u16
+
+
+def _copy_prefix_kv_2d(
+    cu: Any,
+    dst_ptr: int,
+    max_ctx: int,
+    k_s: torch.Tensor,
+    v_s: torch.Tensor,
+    n_rows: int,
+    seq_len: int,
+    head_dim: int,
+    label: str,
+) -> None:
+    kv = torch.stack([k_s, v_s], dim=2).reshape(n_rows, seq_len * head_dim)
+    kv_np = np.ascontiguousarray(kv.view(torch.uint8).cpu().numpy())
+    row_bytes = seq_len * head_dim * 2
+    cp = CUDA_MEMCPY2D()
+    cp.srcMemoryType = CU_MEMORYTYPE_HOST
+    cp.srcHost = ctypes.c_void_p(kv_np.ctypes.data)
+    cp.srcPitch = row_bytes
+    cp.dstMemoryType = CU_MEMORYTYPE_DEVICE
+    cp.dstDevice = dst_ptr
+    cp.dstPitch = max_ctx * head_dim * 2
+    cp.WidthInBytes = row_bytes
+    cp.Height = n_rows
+    cu.check(cu.cuMemcpy2DAsync(ctypes.byref(cp), None), label)
+
+
+def _launch_and_wait(
+    runner: Any,
+    cfg: _CUlaunchConfigFull,
+    params: Any,
+    attrs_list: list[_CUlaunchAttributeFull],
+    n_steps: int,
+    timeout_s: float,
+    tag: str,
+) -> tuple[list[int], torch.Tensor, float]:
+    if attrs_list:
+        arr = (_CUlaunchAttributeFull * len(attrs_list))(*attrs_list)
+        cfg.attrs = arr
+        cfg.numAttrs = len(attrs_list)
+    else:
+        arr = None
+        cfg.attrs = None
+        cfg.numAttrs = 0
+    cfg_p = ctypes.cast(ctypes.byref(cfg), ctypes.POINTER(CUlaunchConfig))
+    e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    e0.record()
+    runner._cu.check(runner._cu.cuLaunchKernelEx(cfg_p, runner._fn, params, None), f"cuLaunchKernelEx({tag})")
+    e1.record()
+    t0 = time.monotonic()
+    while not e1.query():
+        if time.monotonic() - t0 > timeout_s:
+            print(f"[WATCHDOG{tag}] kernel still running after {timeout_s:.1f}s; dumping...", flush=True)
+            runner.dump_hang_diagnostics()
+            raise TimeoutError(f"Kernel hung > {timeout_s}s")
+        time.sleep(0.002)
+    torch.cuda.synchronize()
+    total_us = float(e0.elapsed_time(e1) * 1000.0)
+    return runner.out_toks_t[:n_steps].cpu().tolist(), runner.logits_t.detach().cpu().clone(), total_us
+
+
+def _close_runner(runner: Any, buf_names: tuple[str, ...]) -> None:
+    if getattr(runner, "max_persisting_l2", 0) > 0:
+        try:
+            runner.set_apw(False)
+        except Exception:
+            pass
+    if getattr(runner, "_mod", None) and runner._mod.value:
+        runner._cu.cuModuleUnload(runner._mod)
+        runner._mod = ctypes.c_void_p()
+    for name in buf_names:
+        buf = getattr(runner, name, None)
+        if buf is not None:
+            buf.free()
 
 
 class DualDieContigBuffer:
@@ -116,16 +280,11 @@ class DualDieContigBuffer:
         self._cu = cu
         self.req_bytes = int(per_die_bytes)
         self._handles: list[int] = []
-        self._va = 0
-        self.total_mapped_bytes = 0
-        self.aligned_bytes = 0
-        self.ptr0 = 0
-        self.ptr1 = 0
+        self._va = self.total_mapped_bytes = self.aligned_bytes = self.ptr0 = self.ptr1 = 0
         self._is_vmm = False
 
         if dom0 is not None and dom1 is not None:
-            props = []
-            gran = 0
+            props, gran = [], 0
             for dom in (dom0, dom1):
                 prop = CUmemAllocationProp()
                 prop.type = CU_MEM_ALLOCATION_TYPE_PINNED
@@ -152,10 +311,7 @@ class DualDieContigBuffer:
                     h = ctypes.c_uint64(0)
                     cu.check(cu.cuMemCreate(ctypes.byref(h), aligned, ctypes.byref(prop), 0), f"cuMemCreate(d{idx})")
                     created.append(int(h.value))
-                    cu.check(
-                        cu.cuMemMap(va.value + idx * aligned, aligned, 0, h.value, 0),
-                        f"cuMemMap(d{idx})",
-                    )
+                    cu.check(cu.cuMemMap(va.value + idx * aligned, aligned, 0, h.value, 0), f"cuMemMap(d{idx})")
                     mapped += 1
                 desc = CUmemAccessDesc()
                 desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE
@@ -169,13 +325,9 @@ class DualDieContigBuffer:
                     cu.cuMemRelease(h_val)
                 cu.cuMemAddressFree(va.value, total)
                 raise
-            self._handles = created
-            self._va = int(va.value)
-            self.aligned_bytes = aligned
-            self.total_mapped_bytes = total
-            self.ptr0 = int(va.value)
-            self.ptr1 = int(va.value + aligned)
-            self._is_vmm = True
+            self._handles, self._va, self._is_vmm = created, int(va.value), True
+            self.aligned_bytes, self.total_mapped_bytes = aligned, total
+            self.ptr0, self.ptr1 = int(va.value), int(va.value + aligned)
             for side, ptr, dom in ((0, self.ptr0, dom0), (1, self.ptr1, dom1)):
                 obs = ctypes.c_int(-2)
                 err = cu.cuPointerGetAttribute(ctypes.byref(obs), CU_POINTER_ATTRIBUTE_LOCALITY_DOMAIN_ORDINAL, ptr)
@@ -187,11 +339,8 @@ class DualDieContigBuffer:
             total = 2 * aligned
             va = ctypes.c_uint64(0)
             cu.check(cu.cuMemAlloc(ctypes.byref(va), total), "cuMemAlloc(dual)")
-            self._va = int(va.value)
-            self.aligned_bytes = aligned
-            self.total_mapped_bytes = total
-            self.ptr0 = int(va.value)
-            self.ptr1 = int(va.value + aligned)
+            self._va, self.aligned_bytes, self.total_mapped_bytes = int(va.value), aligned, total
+            self.ptr0, self.ptr1 = int(va.value), int(va.value + aligned)
 
     def copy_die(self, side: int, arr: np.ndarray) -> None:
         arr = np.ascontiguousarray(arr)
@@ -211,25 +360,7 @@ class DualDieContigBuffer:
             self._handles = []
         else:
             self._cu.cuMemFree(self._va)
-        self._va = 0
-        self.ptr0 = 0
-        self.ptr1 = 0
-
-AUX_OFF_KEYS = (
-    "ln_1_w", "ln_1_b", "ln_2_w", "ln_2_b", "ln_f_w", "ln_f_b",
-    "qkv_b", "o_b", "fc_b", "down_b", "wpe", "total_bytes",
-    "ln_w_all",
-    "qkv_cgb_d0", "qkv_cgb_d1",
-    "fc_cgb_d0", "fc_cgb_d1",
-    "lm_cgb_d0", "lm_cgb_d1",
-)
-
-XL_SMEM_BYTES_BY_ENGINE = {"bf16": 0x30000, "f8c12": 0x30000}  # 192 KiB both (6-slot double-buffered HMMA)
-XL_SMEM_BYTES = 0x30000
-XL_ACT_HEADER_BYTES = 0x1000
-XL_ACT_SET_STRIDE = 0x2e0000
-XL_KV_OFFSET = 0x5d0000
-XL_DEFAULT_PF_WIN = {"bf16": 1024, "f8c12": 1024}
+        self._va = self.ptr0 = self.ptr1 = 0
 
 
 def _dma_dump_range(cu: Any, dev_ptr: int, nbytes: int) -> np.ndarray:
@@ -283,29 +414,20 @@ class GPT2XLRunner:
         self.vocab_pad = int(self.meta["vocab_pad"])
         self.lm_tiles16 = int(self.meta["lm_tiles16_per_die"])
         self.max_ctx = int(max_ctx)
-        self.pf_window_units: int | None = None if pf_window_units is None else int(pf_window_units)
+        self.pf_window_units = None if pf_window_units is None else int(pf_window_units)
         self.cluster_size = int(cluster_size)
 
         cu = _get_driver()
         self._cu = cu
-        self.sm_side_bytes, self.placed, self.topo = detect_b200_topology(allow_unplaced=allow_unplaced)
+        self.sm_side_bytes, self.placed, self.topo, dom0, dom1 = _detect_dies(allow_unplaced)
         topo_cl = int(self.topo.get("cluster_size", 1))
         if topo_cl < 2:
             self.cluster_size = 1
         elif self.cluster_size not in (1, 2, 4):
             self.cluster_size = max(1, min(self.cluster_size, topo_cl))
-        dom0 = 0 if self.placed else None
-        dom1 = 1 if self.placed else None
-        if self.placed and int(self.topo.get("side0_sms", 0)) < int(self.topo.get("side1_sms", 0)):
-            dom0, dom1 = 1, 0
-            self.sm_side_bytes = bytes((b ^ 0x80) if b != 0xFF else 0xFF for b in self.sm_side_bytes)
-            self.topo = dict(self.topo)
-            self.topo["side0_sms"], self.topo["side1_sms"] = self.topo["side1_sms"], self.topo["side0_sms"]
-            self.topo["swapped_dies"] = True
 
         # Round weight buffer sizes up to full 32 KiB TMA units (zero out-of-bounds TMA reads)
-        w0_raw = np.ascontiguousarray(packed["w0"])
-        w1_raw = np.ascontiguousarray(packed["w1"])
+        w0_raw, w1_raw = np.ascontiguousarray(packed["w0"]), np.ascontiguousarray(packed["w1"])
         self.units_d0 = (int(w0_raw.size) + 32767) // 32768
         self.units_d1 = (int(w1_raw.size) + 32767) // 32768
         self.w0_buf = DieBuffer(self.units_d0 * 32768, dom0)
@@ -313,41 +435,21 @@ class GPT2XLRunner:
         self.w0_buf.copy_from_numpy(w0_raw)
         self.w1_buf.copy_from_numpy(w1_raw)
 
-        self.lm_off_d0_256 = int(self.meta["layer_bytes_per_die"][0]) // 256
-        self.lm_off_d1_256 = int(self.meta["layer_bytes_per_die"][1]) // 256
-        assert int(self.meta["layer_bytes_per_die"][0]) % 256 == 0
-        assert int(self.meta["layer_bytes_per_die"][1]) % 256 == 0
+        lb0, lb1 = int(self.meta["layer_bytes_per_die"][0]), int(self.meta["layer_bytes_per_die"][1])
+        assert lb0 % 256 == 0 and lb1 % 256 == 0
+        self.lm_off_d0_256, self.lm_off_d1_256 = lb0 // 256, lb1 // 256
 
-        self.em0_buf: DieBuffer | None = None
-        self.em1_buf: DieBuffer | None = None
-        if engine in ("f8c12", "lm_f8"):
-            em0 = np.ascontiguousarray(packed["em0"])
-            em1 = np.ascontiguousarray(packed["em1"])
-            self.em0_buf = DieBuffer(em0.nbytes, dom0)
-            self.em1_buf = DieBuffer(em1.nbytes, dom1)
-            self.em0_buf.copy_from_numpy(em0)
-            self.em1_buf.copy_from_numpy(em1)
-
-        aux_np = np.ascontiguousarray(packed["aux"])
-        self.aux_buf = DieBuffer(aux_np.nbytes, None)
-        self.aux_buf.copy_from_numpy(aux_np)
-        aux_offs_arr = np.array([int(self.meta["aux_offsets"][k]) for k in AUX_OFF_KEYS], dtype=np.uint32)
-        self.aux_offs_buf = DieBuffer(aux_offs_arr.nbytes, None)
-        self.aux_offs_buf.copy_from_numpy(aux_offs_arr)
-
+        self.em0_buf, self.em1_buf, self.aux_buf, self.aux_offs_buf, self.sm_side_buf = _alloc_common_buffers(
+            packed, engine, dom0, dom1, self.sm_side_bytes
+        )
         # Workspace + KV cache per die (Die 0: 13 heads, Die 1: 12 heads)
-        kv_d0_bytes = self.n_layers * 13 * 2 * self.max_ctx * self.head_dim * 2
-        kv_d1_bytes = self.n_layers * 12 * 2 * self.max_ctx * self.head_dim * 2
-        self.rw0_buf = DieBuffer(XL_KV_OFFSET + kv_d0_bytes, dom0)
-        self.rw1_buf = DieBuffer(XL_KV_OFFSET + kv_d1_bytes, dom1)
-
-        self.sm_side_buf = DieBuffer(256, None)
-        self.sm_side_buf.copy_from_numpy(np.frombuffer(self.sm_side_bytes, dtype=np.uint8))
-
+        kv_unit = self.n_layers * 2 * self.max_ctx * self.head_dim * 2
+        self.rw0_buf = DieBuffer(XL_KV_OFFSET + 13 * kv_unit, dom0)
+        self.rw1_buf = DieBuffer(XL_KV_OFFSET + 12 * kv_unit, dom1)
         self.logits_t = torch.empty((self.vocab_raw,), dtype=torch.float32, device="cuda")
         self.out_toks_t = torch.empty((2048,), dtype=torch.int32, device="cuda")
 
-        # 256B-promoted 2D TMA descriptors: dim0=256, stride0=256, box0=16, box1=128 -> 2 KiB sink pulls 32 KiB/unit
+        # 256B-promoted 2D TMA descriptors: dim0=256, box0=16, box1=128 -> 2 KiB sink pulls 32 KiB/unit
         self.mw0 = encode_tma_2d(
             self.w0_buf.ptr, CU_TENSOR_MAP_DATA_TYPE_UINT8, 256, self.units_d0 * 128, 256, 16, 128,
             CU_TENSOR_MAP_SWIZZLE_NONE,
@@ -360,34 +462,18 @@ class GPT2XLRunner:
         assert self.max_ctx >= 64 and self.max_ctx % 64 == 0
         self.mkv0 = encode_tma_2d(
             self.rw0_buf.ptr + XL_KV_OFFSET, CU_TENSOR_MAP_DATA_TYPE_UINT8,
-            128, self.n_layers * 13 * 2 * self.max_ctx, 128, 128, 64,
-            CU_TENSOR_MAP_SWIZZLE_128B,
+            128, self.n_layers * 13 * 2 * self.max_ctx, 128, 128, 64, CU_TENSOR_MAP_SWIZZLE_128B,
         )
         self.mkv1 = encode_tma_2d(
             self.rw1_buf.ptr + XL_KV_OFFSET, CU_TENSOR_MAP_DATA_TYPE_UINT8,
-            128, self.n_layers * 12 * 2 * self.max_ctx, 128, 128, 64,
-            CU_TENSOR_MAP_SWIZZLE_128B,
+            128, self.n_layers * 12 * 2 * self.max_ctx, 128, 128, 64, CU_TENSOR_MAP_SWIZZLE_128B,
         )
 
-        # Load cubin
         self.smem_bytes = XL_SMEM_BYTES_BY_ENGINE[engine]
         cpath = Path(cubin_path) if cubin_path is not None else (KERNELS_DIR / f"gpt2_xl_{engine}.cubin")
-        cubin_bytes = cpath.read_bytes()
-        self.cubin_sha256 = hashlib.sha256(cubin_bytes).hexdigest()
-        self._mod = ctypes.c_void_p()
-        self._fn = ctypes.c_void_p()
-        cu.check(cu.cuModuleLoadData(ctypes.byref(self._mod), cubin_bytes), f"cuModuleLoadData({cpath.name})")
-        kname = f"gpt2_xl_{engine}_mk".encode()
-        cu.check(cu.cuModuleGetFunction(ctypes.byref(self._fn), self._mod, kname), f"cuModuleGetFunction({kname})")
-        cu.check(
-            cu.cuFuncSetAttribute(self._fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, self.smem_bytes),
-            "cuFuncSetAttribute(smem)",
+        self._mod, self._fn, self.cubin_sha256 = _load_cubin(
+            cu, cpath, f"gpt2_xl_{engine}_mk".encode(), self.smem_bytes, allow_cluster=True
         )
-        cu.check(
-            cu.cuFuncSetAttribute(self._fn, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1),
-            "cuFuncSetAttribute(cluster)",
-        )
-
         self.reset_workspace()
 
     def reset_workspace(self) -> None:
@@ -396,57 +482,30 @@ class GPT2XLRunner:
             buf.zero_range_async(0, XL_ACT_HEADER_BYTES)
             buf.zero_range_async(XL_ACT_HEADER_BYTES, XL_ACT_SET_STRIDE)
             buf.zero_range_async(XL_ACT_HEADER_BYTES + XL_ACT_SET_STRIDE, XL_ACT_SET_STRIDE)
-            buf.zero_range_async(0x5c2000, 0xa000)  # attn_part + down_split[2][32] (+0x5cb000..+0x5cbfff)
+            buf.zero_range_async(0x5C2000, 0xA000)  # attn_part + down_split[2][32] (+0x5cb000..+0x5cbfff)
         torch.cuda.synchronize()
 
     def seed_step0(self, weights: dict[str, Any], token_id: int, pos: int) -> None:
-        """Pre-fill ActSet[0] ln_part[0] (+0x001000), full h_buf[0] (+0x01a000), h_scaled[0] (+0x0dc000) on BOTH dies."""
-        h = (weights["wte"][token_id].float() + weights["wpe"][pos].float()).contiguous()
-        h_np = np.ascontiguousarray(h.numpy(), dtype=np.float32)
-        h_u32 = h_np.view(np.uint32).copy()
-        h_u32[h_u32 == 0] = 0x80000000
-        # Canonicalized BF16 h_scaled[0] = bf16(ln_1_w[0] * h) (3,200 B, replicated on both dies)
-        h_sc = (h * weights["layers"][0]["ln_1_w"].float()).to(torch.bfloat16).contiguous()
-        h_sc_u16 = np.ascontiguousarray(h_sc.view(torch.uint16).numpy(), dtype=np.uint16).copy()
-        h_sc_u16[h_sc_u16 == 0] = 0x8000
-        # 100 disjoint 16-element {sum1, sum2} pairs for ln_part[0]
-        h_16 = h_np.reshape(100, 16)
-        lnp = np.empty((100, 2), dtype=np.float32)
-        lnp[:, 0] = h_16.sum(axis=1)
-        lnp[:, 1] = (h_16 * h_16).sum(axis=1)
-        lnp_u32 = np.ascontiguousarray(lnp).view(np.uint32).copy()
-        lnp_u32[lnp_u32 == 0] = 0x80000000
-        for side, buf in ((0, self.rw0_buf), (1, self.rw1_buf)):
+        """Pre-fill ActSet[0] ln_part[0] (+0x001000), h_buf[0] (+0x01a000), h_scaled[0] (+0x0dc000) on BOTH dies."""
+        lnp_u32, h_u32, h_sc_u16 = _build_seed_step0_arrays(weights, token_id, pos, self.hidden)
+        for buf in (self.rw0_buf, self.rw1_buf):
             base = buf.ptr + XL_ACT_HEADER_BYTES
-            self._cu.check(self._cu.cuMemcpyHtoD(base + 0x001000, lnp_u32.ctypes.data, lnp_u32.nbytes), "seed ln_part[0]")
-            self._cu.check(self._cu.cuMemcpyHtoD(base + 0x01a000, h_u32.ctypes.data, h_u32.nbytes), "seed h_buf[0]")
-            self._cu.check(self._cu.cuMemcpyHtoD(base + 0x0dc000, h_sc_u16.ctypes.data, h_sc_u16.nbytes), "seed h_scaled[0]")
+            self._cu.check(self._cu.cuMemcpyHtoD(base + 0x001000, lnp_u32.ctypes.data, lnp_u32.nbytes), "seed lnp[0]")
+            self._cu.check(self._cu.cuMemcpyHtoD(base + 0x01A000, h_u32.ctypes.data, h_u32.nbytes), "seed h_buf[0]")
+            self._cu.check(self._cu.cuMemcpyHtoD(base + 0x0DC000, h_sc_u16.ctypes.data, h_sc_u16.nbytes), "seed h_sc[0]")
         torch.cuda.synchronize()
 
     def load_prefix_kv(self, k_prefix: torch.Tensor, v_prefix: torch.Tensor) -> None:
         """Load `[n_layers, seq_len, n_head, 64]` BF16 prefix K/V into Die 0 (13h) & Die 1 (12h)."""
         nl, seq_len, nh, hd = k_prefix.shape
         assert nl == self.n_layers and nh == 25 and hd == self.head_dim and seq_len <= self.max_ctx
-        # Layout in rw[side]+0x100000: [layer, local_head, 2(K,V), max_ctx, 64] BF16
-        for side, h0, h1, buf in ((0, 0, 13, self.rw0_buf), (1, 13, 25, self.rw1_buf)):
-            nh_loc = h1 - h0
+        for h0, h1, buf in ((0, 13, self.rw0_buf), (13, 25, self.rw1_buf)):
             k_s = k_prefix[:, :, h0:h1, :].permute(0, 2, 1, 3).to(torch.bfloat16).contiguous()
             v_s = v_prefix[:, :, h0:h1, :].permute(0, 2, 1, 3).to(torch.bfloat16).contiguous()
-            kv = torch.stack([k_s, v_s], dim=2).reshape(nl * nh_loc * 2, seq_len * hd)
-            kv_np = np.ascontiguousarray(kv.view(torch.uint8).cpu().numpy())
-            dst_pitch = self.max_ctx * hd * 2
-            # Copy using offset pointer via CUDA_MEMCPY2D
-            from runtime import CUDA_MEMCPY2D, CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_HOST
-            cp = CUDA_MEMCPY2D()
-            cp.srcMemoryType = CU_MEMORYTYPE_HOST
-            cp.srcHost = ctypes.c_void_p(kv_np.ctypes.data)
-            cp.srcPitch = seq_len * hd * 2
-            cp.dstMemoryType = CU_MEMORYTYPE_DEVICE
-            cp.dstDevice = buf.ptr + XL_KV_OFFSET
-            cp.dstPitch = dst_pitch
-            cp.WidthInBytes = seq_len * hd * 2
-            cp.Height = nl * nh_loc * 2
-            self._cu.check(self._cu.cuMemcpy2DAsync(ctypes.byref(cp), None), "load_prefix_kv")
+            _copy_prefix_kv_2d(
+                self._cu, buf.ptr + XL_KV_OFFSET, self.max_ctx, k_s, v_s, nl * (h1 - h0) * 2, seq_len, hd,
+                "load_prefix_kv",
+            )
         torch.cuda.synchronize()
 
     def dump_hang_diagnostics(self) -> None:
@@ -455,7 +514,7 @@ class GPT2XLRunner:
         for side, buf in ((0, self.rw0_buf), (1, self.rw1_buf)):
             hdr = _dma_dump_range(self._cu, buf.ptr, 0x880)
             print(
-                f"[DIAG die={side}] unit_tickets={int(hdr[0x000>>2])} consumed={int(hdr[0x080>>2])} "
+                f"[DIAG die={side}] unit_tickets={int(hdr[0])} consumed={int(hdr[0x80>>2])} "
                 f"all_done={int(hdr[0x100>>2])} td_arr={int(hdr[0x180>>2])} td_arr2={int(hdr[0x1c0>>2])} "
                 f"argmax_arr={hdr[(0x780>>2):(0x788>>2)].tolist()} "
                 f"both_dies={hdr[(0x800>>2):(0x808>>2)].tolist()} "
@@ -466,9 +525,9 @@ class GPT2XLRunner:
                 base = buf.ptr + XL_ACT_HEADER_BYTES + s * XL_ACT_SET_STRIDE
                 ah = _dma_dump_range(self._cu, base, 0x100)
                 lnp = _dma_dump_range(self._cu, base + 0x001000, (2 * nl + 1) * 0x400)
-                qkv = _dma_dump_range(self._cu, base + 0x13e000, nl * 0x2000)
-                att = _dma_dump_range(self._cu, base + 0x19e000, nl * 0x800)
-                op = _dma_dump_range(self._cu, base + 0x1b6000, nl * 0x2000)
+                qkv = _dma_dump_range(self._cu, base + 0x13E000, nl * 0x2000)
+                att = _dma_dump_range(self._cu, base + 0x19E000, nl * 0x800)
+                op = _dma_dump_range(self._cu, base + 0x1B6000, nl * 0x2000)
                 mlp = _dma_dump_range(self._cu, base + 0x216000, nl * 0x2000)
                 dp = _dma_dump_range(self._cu, base + 0x276000, nl * 0x2000)
                 lnp_nz = [int(np.count_nonzero(lnp[i * 256 : i * 256 + 200])) for i in range(2 * nl + 1)]
@@ -479,199 +538,64 @@ class GPT2XLRunner:
                 dp_nz = [int(np.count_nonzero(dp[l * 2048 : l * 2048 + 1600])) for l in range(nl)]
                 print(
                     f"[DIAG die={side} ActSet[{s}]] tile_tickets={int(ah[0])} argmax_done={int(ah[0x80>>2])} "
-                    f"lnp_nz={lnp_nz} qkv_nz={qkv_nz} att_nz={att_nz} mlp_nz={mlp_nz} "
-                    f"op_nz={op_nz} dp_nz={dp_nz}",
+                    f"lnp_nz={lnp_nz} qkv_nz={qkv_nz} att_nz={att_nz} mlp_nz={mlp_nz} op_nz={op_nz} dp_nz={dp_nz}",
                     flush=True,
                 )
-            pf = _dma_dump_range(self._cu, buf.ptr + 0x900, 0x60)
-            print(f"[DIAG die={side} prof_raw[:16]] {pf[:16].tolist()}", flush=True)
 
     def run(
-        self,
-        pos: int,
-        token_id: int,
-        n_steps: int,
-        grid: int | None = None,
-        mode: int = 0,
-        timeout_s: float = 10.0,
+        self, pos: int, token_id: int, n_steps: int, grid: int | None = None, mode: int = 0, timeout_s: float = 10.0
     ) -> tuple[list[int], torch.Tensor, float]:
         """Launch persistent decode kernel for `n_steps` dependent steps; return `(tokens, logits, total_us)`."""
-        num_sms = int(self.topo["num_sms"])
-        g = int(grid or num_sms)
-
-        p_w0 = ctypes.c_uint64(self.w0_buf.ptr)
-        p_w1 = ctypes.c_uint64(self.w1_buf.ptr)
-        p_aux = ctypes.c_uint64(self.aux_buf.ptr)
-        p_aux_offs = ctypes.c_uint64(self.aux_offs_buf.ptr)
-        p_rw0 = ctypes.c_uint64(self.rw0_buf.ptr)
-        p_rw1 = ctypes.c_uint64(self.rw1_buf.ptr)
-        p_sm = ctypes.c_uint64(self.sm_side_buf.ptr)
-        p_logits = ctypes.c_uint64(self.logits_t.data_ptr())
-        p_toks = ctypes.c_uint64(self.out_toks_t.data_ptr())
-        p_nl = ctypes.c_uint32(self.n_layers)
-        p_lmt = ctypes.c_uint32(self.lm_tiles16)
-        p_lmd0 = ctypes.c_uint32(self.lm_off_d0_256)
-        p_lmd1 = ctypes.c_uint32(self.lm_off_d1_256)
-        p_mctx = ctypes.c_uint32(self.max_ctx)
-        p_pos = ctypes.c_uint32(int(pos))
-        p_tok = ctypes.c_uint32(int(token_id))
+        g = int(grid or self.topo["num_sms"])
         if self.pf_window_units is not None:
             pfw_eff = self.pf_window_units
         elif self.engine == "f8c12":
             pfw_eff = 1024 if (int(pos) + int(n_steps)) <= 256 else 1
         else:
             pfw_eff = XL_DEFAULT_PF_WIN[self.engine]
-        p_pfw = ctypes.c_uint32(pfw_eff)
-        p_ns = ctypes.c_uint32(int(n_steps))
-        p_u0 = ctypes.c_uint32(self.units_d0)
-        p_u1 = ctypes.c_uint32(self.units_d1)
         mode_eff = (int(mode) & ~2) | (2 if self.cluster_size > 1 else 0)
-        p_mode = ctypes.c_uint32(mode_eff)
 
-        if self.engine == "bf16":
-            params = (ctypes.c_void_p * 25)(
-                self.mw0.addr, self.mw1.addr, self.mkv0.addr, self.mkv1.addr,
-                ctypes.addressof(p_w0), ctypes.addressof(p_w1),
-                ctypes.addressof(p_aux), ctypes.addressof(p_aux_offs),
-                ctypes.addressof(p_rw0), ctypes.addressof(p_rw1),
-                ctypes.addressof(p_sm), ctypes.addressof(p_logits), ctypes.addressof(p_toks),
-                ctypes.addressof(p_nl), ctypes.addressof(p_lmt),
-                ctypes.addressof(p_lmd0), ctypes.addressof(p_lmd1),
-                ctypes.addressof(p_mctx), ctypes.addressof(p_pos), ctypes.addressof(p_tok),
-                ctypes.addressof(p_pfw), ctypes.addressof(p_ns),
-                ctypes.addressof(p_u0), ctypes.addressof(p_u1), ctypes.addressof(p_mode),
+        u64 = [
+            ctypes.c_uint64(self.w0_buf.ptr), ctypes.c_uint64(self.w1_buf.ptr),
+            ctypes.c_uint64(self.aux_buf.ptr), ctypes.c_uint64(self.aux_offs_buf.ptr),
+            ctypes.c_uint64(self.rw0_buf.ptr), ctypes.c_uint64(self.rw1_buf.ptr),
+            ctypes.c_uint64(self.sm_side_buf.ptr), ctypes.c_uint64(self.logits_t.data_ptr()),
+            ctypes.c_uint64(self.out_toks_t.data_ptr()),
+        ]
+        u32 = [
+            ctypes.c_uint32(v) for v in (
+                self.n_layers, self.lm_tiles16, self.lm_off_d0_256, self.lm_off_d1_256,
+                self.max_ctx, int(pos), int(token_id), pfw_eff, int(n_steps),
+                self.units_d0, self.units_d1, mode_eff,
             )
+        ]
+        tma_ptrs = [self.mw0.addr, self.mw1.addr, self.mkv0.addr, self.mkv1.addr]
+        if self.engine == "bf16":
+            arg_ptrs = tma_ptrs + [ctypes.addressof(x) for x in u64 + u32]
         else:
             assert self.em0_buf is not None and self.em1_buf is not None
-            p_em0 = ctypes.c_uint64(self.em0_buf.ptr)
-            p_em1 = ctypes.c_uint64(self.em1_buf.ptr)
-            params = (ctypes.c_void_p * 27)(
-                self.mw0.addr, self.mw1.addr, self.mkv0.addr, self.mkv1.addr,
-                ctypes.addressof(p_w0), ctypes.addressof(p_w1),
-                ctypes.addressof(p_em0), ctypes.addressof(p_em1),
-                ctypes.addressof(p_aux), ctypes.addressof(p_aux_offs),
-                ctypes.addressof(p_rw0), ctypes.addressof(p_rw1),
-                ctypes.addressof(p_sm), ctypes.addressof(p_logits), ctypes.addressof(p_toks),
-                ctypes.addressof(p_nl), ctypes.addressof(p_lmt),
-                ctypes.addressof(p_lmd0), ctypes.addressof(p_lmd1),
-                ctypes.addressof(p_mctx), ctypes.addressof(p_pos), ctypes.addressof(p_tok),
-                ctypes.addressof(p_pfw), ctypes.addressof(p_ns),
-                ctypes.addressof(p_u0), ctypes.addressof(p_u1), ctypes.addressof(p_mode),
-            )
+            em = [ctypes.c_uint64(self.em0_buf.ptr), ctypes.c_uint64(self.em1_buf.ptr)]
+            arg_ptrs = tma_ptrs + [ctypes.addressof(x) for x in u64[:2] + em + u64[2:] + u32]
+        params = (ctypes.c_void_p * len(arg_ptrs))(*arg_ptrs)
 
-        cfg = CUlaunchConfig()
-        cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = g, 1, 1
-        cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = BLOCK_THREADS, 1, 1
-        cfg.sharedMemBytes = self.smem_bytes
-        cfg.hStream = None
+        cfg = _CUlaunchConfigFull(
+            gridDimX=g, gridDimY=1, gridDimZ=1, blockDimX=BLOCK_THREADS, blockDimY=1, blockDimZ=1,
+            sharedMemBytes=self.smem_bytes, hStream=None,
+        )
         if self.cluster_size == 4:
-            attrs = (CUlaunchAttribute * 2)()
-            attrs[0].id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
-            attrs[0].value.clusterDim.x = 2
-            attrs[0].value.clusterDim.y = 1
-            attrs[0].value.clusterDim.z = 1
-            attrs[1].id = CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION
-            attrs[1].value.clusterDim.x = 4
-            attrs[1].value.clusterDim.y = 1
-            attrs[1].value.clusterDim.z = 1
-            cfg.attrs = attrs
-            cfg.numAttrs = 2
+            attrs = [
+                _make_cluster_attr(CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, 2),
+                _make_cluster_attr(CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION, 4),
+            ]
         else:
-            attr = CUlaunchAttribute()
-            attr.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
-            attr.value.clusterDim.x = self.cluster_size
-            attr.value.clusterDim.y = 1
-            attr.value.clusterDim.z = 1
-            cfg.attrs = ctypes.pointer(attr)
-            cfg.numAttrs = 1
-
-        e0 = torch.cuda.Event(enable_timing=True)
-        e1 = torch.cuda.Event(enable_timing=True)
-        e0.record()
-        self._cu.check(self._cu.cuLaunchKernelEx(ctypes.byref(cfg), self._fn, params, None), "cuLaunchKernelEx")
-        e1.record()
-        t0 = time.monotonic()
-        while not e1.query():
-            if time.monotonic() - t0 > timeout_s:
-                print(f"[WATCHDOG] kernel still running after {timeout_s:.1f}s; dumping counters...", flush=True)
-                self.dump_hang_diagnostics()
-                raise TimeoutError(f"Kernel hung > {timeout_s}s")
-            time.sleep(0.002)
-        torch.cuda.synchronize()
-        total_us = float(e0.elapsed_time(e1) * 1000.0)
-        toks = self.out_toks_t[:n_steps].cpu().tolist()
-        return toks, self.logits_t.detach().cpu().clone(), total_us
-
-    def read_profile_trace(self) -> dict[str, Any]:
-        """Read step-1 `SR_GLOBALTIMERLO` timestamps (ns), L01 MHA times, and final W13 counters."""
-        out: dict[str, Any] = {}
-        n_phases = 4 * self.n_layers + 1
-        for side, buf in ((0, self.rw0_buf), (1, self.rw1_buf)):
-            raw = _dma_dump_range(self._cu, buf.ptr + 0x900, 0x700)
-            t_flag = raw[0 : n_phases * 2 : 2].astype(np.int64)
-            t_copy = raw[1 : n_phases * 2 : 2].astype(np.int64)
-            t_h0_s = int(raw[(0xf40 - 0x900) >> 2])
-            t_h0_poll = int(raw[(0xf44 - 0x900) >> 2])
-            t_h0_e = int(raw[(0xf48 - 0x900) >> 2])
-            t_h0_loop = int(raw[(0xf4c - 0x900) >> 2])
-            t_hlast_s = int(raw[(0xf50 - 0x900) >> 2])
-            t_hlast_poll = int(raw[(0xf54 - 0x900) >> 2])
-            t_hlast_e = int(raw[(0xf58 - 0x900) >> 2])
-            t_hlast_loop = int(raw[(0xf5c - 0x900) >> 2])
-            t_end = int(raw[(0xf80 - 0x900) >> 2])
-            unit_t = int(raw[(0xf90 - 0x900) >> 2])
-            cons_u = int(raw[(0xf94 - 0x900) >> 2])
-            t_o_task49 = int(raw[(0xf74 - 0x900) >> 2])
-            t_o_loc_max = int(raw[(0xf84 - 0x900) >> 2])
-            l24_u_tick = int(raw[(0xf78 - 0x900) >> 2])
-            l24_cons = int(raw[(0xf7c - 0x900) >> 2])
-            actual_cl = int(raw[(0xf38 - 0x900) >> 2])
-            diag_w12_w8 = raw[(0xf08 - 0x900) >> 2 : (0xf38 - 0x900) >> 2].astype(np.uint32).copy()
-            diag_w15 = raw[(0xf60 - 0x900) >> 2 : (0xf74 - 0x900) >> 2].astype(np.uint32).copy()
-            step_ts = raw[(0xfa0 - 0x900) >> 2 : (0xfe8 - 0x900) >> 2].astype(np.uint32).copy()
-            s2_diag = raw[(0xfe8 - 0x900) >> 2 : (0x1000 - 0x900) >> 2].astype(np.uint32).copy()
-            w12_step1 = s2_diag
-            out[side] = {
-                "t_flag": t_flag,
-                "t_copy": t_copy,
-                "t_h0_s": t_h0_s,
-                "t_h0_poll": t_h0_poll,
-                "t_h0_e": t_h0_e,
-                "t_h0_loop": t_h0_loop,
-                "t_hlast_s": t_hlast_s,
-                "t_hlast_poll": t_hlast_poll,
-                "t_hlast_e": t_hlast_e,
-                "t_hlast_loop": t_hlast_loop,
-                "t_o_task49": t_o_task49,
-                "t_o_loc_max": t_o_loc_max,
-                "l24_u_tick": l24_u_tick,
-                "l24_cons": l24_cons,
-                "actual_cl": actual_cl,
-                "t_end": t_end,
-                "unit_tickets": unit_t,
-                "consumed_units": cons_u,
-                "diag_w12_w8": diag_w12_w8,
-                "diag_w15": diag_w15,
-                "step_ts": step_ts,
-                "s2_diag": s2_diag,
-                "w12_step1": w12_step1,
-            }
-        return out
+            attrs = [_make_cluster_attr(CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, self.cluster_size)]
+        return _launch_and_wait(self, cfg, params, attrs, n_steps, timeout_s, "")
 
     def close(self) -> None:
-        if getattr(self, "max_persisting_l2", 0) > 0:
-            try:
-                self.set_apw(False)
-            except Exception:
-                pass
-        if getattr(self, "_mod", None) and self._mod.value:
-            self._cu.cuModuleUnload(self._mod)
-            self._mod = ctypes.c_void_p()
-        for name in ("w0_buf", "w1_buf", "em0_buf", "em1_buf", "aux_buf", "aux_offs_buf",
-                     "rw0_buf", "rw1_buf", "sm_side_buf"):
-            b = getattr(self, name, None)
-            if b is not None:
-                b.free()
+        _close_runner(self, (
+            "w0_buf", "w1_buf", "em0_buf", "em1_buf", "aux_buf", "aux_offs_buf",
+            "rw0_buf", "rw1_buf", "sm_side_buf",
+        ))
 
 
 def compute_exact_mirror_apw(
@@ -699,16 +623,8 @@ def compute_exact_mirror_apw(
                     while t < 144:
                         st.append(base + t)
                         t += s_die
-                elif schedule in ("ovl", "ovl_fc48"):
-                    if r < 12:
-                        st.append(base + r)
-                    else:
-                        t = r
-                        while t < 144:
-                            st.append(base + t)
-                            t += s_die - 12
                 else:
-                    t0 = (r - 48) if r >= 48 else (r + s_die - 48)
+                    t0 = r if schedule.startswith("ovl") else ((r - 48) if r >= 48 else (r + s_die - 48))
                     if t0 < 12:
                         st.append(base + t0)
                     else:
@@ -734,14 +650,12 @@ def compute_exact_mirror_apw(
             out.append(st)
         return out
 
-    d0_lists = _stages_for_die(s0)
-    d1_lists = _stages_for_die(s1)
+    d0_lists, d1_lists = _stages_for_die(s0), _stages_for_die(s1)
     d0_min_unpinned = min(st[p_tier] for st in d0_lists if len(st) > p_tier)
     d1_max_unpinned = max(st[-1 - p_tier] for st in d1_lists if len(st) > p_tier)
     total_stages = half_l * 576 + (lm_tiles16 if include_lm else 0)
     d0_skip = (d0_min_unpinned * stage_bytes) & ~4095
-    d1_end = (((d1_max_unpinned + 1) * stage_bytes) + 4095) & ~4095
-    d1_end = min(d1_end, ((total_stages * stage_bytes) + 255) & ~255)
+    d1_end = min((((d1_max_unpinned + 1) * stage_bytes) + 4095) & ~4095, ((total_stages * stage_bytes) + 255) & ~255)
     return int(d0_skip), int(d1_end)
 
 
@@ -775,120 +689,69 @@ class GPT2124MRunner:
         self.max_ctx = int(max_ctx)
         self.use_apw = (engine != "f8c12") if use_apw is None else bool(use_apw)
         self.apw_hit_ratio = float(apw_hit_ratio)
+        self.apw_schedule = "attn48"
 
         cu = _get_driver()
         self._cu = cu
-        self.sm_side_bytes, self.placed, self.topo = detect_b200_topology(allow_unplaced=allow_unplaced)
+        self.sm_side_bytes, self.placed, self.topo, dom0, dom1 = _detect_dies(allow_unplaced)
         self.smem_bytes = S124M_SMEM_BYTES_BY_ENGINE[engine]
         self.cluster_size = int(cluster_size) if cluster_size is not None else 2
         if self.cluster_size > 1 and int(self.topo.get("num_sms", 0)) % self.cluster_size != 0:
             self.cluster_size = 1
-        self.apw_schedule = "attn48"
-        dom0 = 0 if self.placed else None
-        dom1 = 1 if self.placed else None
-        if self.placed and int(self.topo.get("side0_sms", 0)) < int(self.topo.get("side1_sms", 0)):
-            dom0, dom1 = 1, 0
-            self.sm_side_bytes = bytes((b ^ 0x80) if b != 0xFF else 0xFF for b in self.sm_side_bytes)
-            self.topo = dict(self.topo)
-            self.topo["side0_sms"], self.topo["side1_sms"] = self.topo["side1_sms"], self.topo["side0_sms"]
-            self.topo["swapped_dies"] = True
 
-        # For f8c12, map ALL weights (layers + LM = 88.37 MiB/die) inside one DualDieContigBuffer
-        # so the 4-tier mirror-pin APW covers BOTH layers and LM. For bf16, split layers vs streaming LM.
-        lb0 = int(self.meta["layer_bytes_per_die"][0])
-        lb1 = int(self.meta["layer_bytes_per_die"][1])
+        # For f8c12, map layers + LM inside one DualDieContigBuffer so 1 APW covers both.
+        lb0, lb1 = int(self.meta["layer_bytes_per_die"][0]), int(self.meta["layer_bytes_per_die"][1])
         assert lb0 == lb1 and lb0 % 256 == 0
         self.layer_bytes = lb0
-        w0_raw = np.ascontiguousarray(packed["w0"])
-        w1_raw = np.ascontiguousarray(packed["w1"])
+        w0_raw, w1_raw = np.ascontiguousarray(packed["w0"]), np.ascontiguousarray(packed["w1"])
         self.total_w_bytes = int(w0_raw.size)
         if engine == "f8c12":
             assert w0_raw.size == w1_raw.size
             self.layers_buf = DualDieContigBuffer(int(w0_raw.size), dom0, dom1)
             self.layers_buf.copy_die(0, w0_raw)
             self.layers_buf.copy_die(1, w1_raw)
-            self.lm0_buf: DieBuffer | None = None
-            self.lm1_buf: DieBuffer | None = None
-            self.lm0_ptr = self.layers_buf.ptr0 + lb0
-            self.lm1_ptr = self.layers_buf.ptr1 + lb1
+            self.lm0_buf = self.lm1_buf = None
+            self.lm0_ptr, self.lm1_ptr = self.layers_buf.ptr0 + lb0, self.layers_buf.ptr1 + lb1
         else:
             self.layers_buf = DualDieContigBuffer(lb0, dom0, dom1)
             self.layers_buf.copy_die(0, w0_raw[:lb0])
             self.layers_buf.copy_die(1, w1_raw[:lb1])
-            lm0_raw = np.ascontiguousarray(w0_raw[lb0:])
-            lm1_raw = np.ascontiguousarray(w1_raw[lb1:])
+            lm0_raw, lm1_raw = np.ascontiguousarray(w0_raw[lb0:]), np.ascontiguousarray(w1_raw[lb1:])
             self.lm0_buf = DieBuffer(max(256, int(lm0_raw.size)), dom0)
             self.lm1_buf = DieBuffer(max(256, int(lm1_raw.size)), dom1)
             self.lm0_buf.copy_from_numpy(lm0_raw)
             self.lm1_buf.copy_from_numpy(lm1_raw)
-            self.lm0_ptr = self.lm0_buf.ptr
-            self.lm1_ptr = self.lm1_buf.ptr
+            self.lm0_ptr, self.lm1_ptr = self.lm0_buf.ptr, self.lm1_buf.ptr
 
-        self.em0_buf: DieBuffer | None = None
-        self.em1_buf: DieBuffer | None = None
-        if engine in ("f8c12", "lm_f8"):
-            em0 = np.ascontiguousarray(packed["em0"])
-            em1 = np.ascontiguousarray(packed["em1"])
-            self.em0_buf = DieBuffer(em0.nbytes, dom0)
-            self.em1_buf = DieBuffer(em1.nbytes, dom1)
-            self.em0_buf.copy_from_numpy(em0)
-            self.em1_buf.copy_from_numpy(em1)
-
-        aux_np = np.ascontiguousarray(packed["aux"])
-        self.aux_buf = DieBuffer(aux_np.nbytes, None)
-        self.aux_buf.copy_from_numpy(aux_np)
-        aux_offs_arr = np.array([int(self.meta["aux_offsets"][k]) for k in AUX_OFF_KEYS], dtype=np.uint32)
-        self.aux_offs_buf = DieBuffer(aux_offs_arr.nbytes, None)
-        self.aux_offs_buf.copy_from_numpy(aux_offs_arr)
-
+        self.em0_buf, self.em1_buf, self.aux_buf, self.aux_offs_buf, self.sm_side_buf = _alloc_common_buffers(
+            packed, engine, dom0, dom1, self.sm_side_bytes
+        )
         kv_bytes = self.half_l * self.n_head * 2 * self.max_ctx * self.head_dim * 2
         self.rw0_buf = DieBuffer(S124M_KV_OFFSET + kv_bytes, dom0)
         self.rw1_buf = DieBuffer(S124M_KV_OFFSET + kv_bytes, dom1)
-
-        self.sm_side_buf = DieBuffer(256, None)
-        self.sm_side_buf.copy_from_numpy(np.frombuffer(self.sm_side_bytes, dtype=np.uint8))
-
         self.logits_t = torch.empty((self.vocab_raw,), dtype=torch.float32, device="cuda")
         self.out_toks_t = torch.empty((2048,), dtype=torch.int32, device="cuda")
 
         # Configure persisting L2 limit once on the active context.
-        self.max_persisting_l2 = 0
-        self.max_apw_size = 0
-        self.persisting_l2_set = 0
-        max_p = ctypes.c_int(0)
+        self.max_persisting_l2 = self.max_apw_size = self.persisting_l2_set = 0
+        max_p, max_w = ctypes.c_int(0), ctypes.c_int(0)
         if cu.cuDeviceGetAttribute(ctypes.byref(max_p), CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE, 0) == 0:
             self.max_persisting_l2 = int(max_p.value)
-        max_w = ctypes.c_int(0)
-        if max_w_ok := (cu.cuDeviceGetAttribute(ctypes.byref(max_w), CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE, 0) == 0):
+        if cu.cuDeviceGetAttribute(ctypes.byref(max_w), CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE, 0) == 0:
             self.max_apw_size = int(max_w.value)
         else:
             self.max_apw_size = self.max_persisting_l2
         self.set_apw(self.use_apw, self.apw_hit_ratio)
 
         cpath = Path(cubin_path) if cubin_path is not None else (KERNELS_DIR / f"gpt2_124m_{engine}.cubin")
-        cubin_bytes = cpath.read_bytes()
-        self.cubin_sha256 = hashlib.sha256(cubin_bytes).hexdigest()
-        self._mod = ctypes.c_void_p()
-        self._fn = ctypes.c_void_p()
-        cu.check(cu.cuModuleLoadData(ctypes.byref(self._mod), cubin_bytes), f"cuModuleLoadData({cpath.name})")
-        kname = f"gpt2_124m_{engine}_mk".encode()
-        cu.check(cu.cuModuleGetFunction(ctypes.byref(self._fn), self._mod, kname), f"cuModuleGetFunction({kname})")
-        cu.check(
-            cu.cuFuncSetAttribute(self._fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, self.smem_bytes),
-            "cuFuncSetAttribute(smem)",
+        self._mod, self._fn, self.cubin_sha256 = _load_cubin(
+            cu, cpath, f"gpt2_124m_{engine}_mk".encode(), self.smem_bytes, allow_cluster=self.cluster_size > 1
         )
-        if self.cluster_size > 1:
-            cu.check(
-                cu.cuFuncSetAttribute(self._fn, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1),
-                "cuFuncSetAttribute(cluster)",
-            )
         self.reset_workspace()
 
     def set_apw(self, use_apw: bool, hit_ratio: float = 1.0) -> None:
         """Configure persisting L2 carveout and APW hitRatio (0 disables persisting carveout)."""
-        self.use_apw = bool(use_apw)
-        self.apw_hit_ratio = float(hit_ratio)
-        self.persisting_l2_set = 0
+        self.use_apw, self.apw_hit_ratio, self.persisting_l2_set = bool(use_apw), float(hit_ratio), 0
         if self.max_persisting_l2 <= 0:
             return
         lib = self._cu.lib
@@ -899,12 +762,9 @@ class GPT2124MRunner:
             lib.cuCtxResetPersistingL2Cache.restype = ctypes.c_int
             lib._gpt2_limit_bound = True
         lib.cuCtxResetPersistingL2Cache()
-        if self.use_apw:
-            want = min(self.max_persisting_l2, self.layers_buf.total_mapped_bytes)
-            if lib.cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, ctypes.c_size_t(want)) == 0:
-                self.persisting_l2_set = want
-        else:
-            lib.cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, ctypes.c_size_t(0))
+        want = min(self.max_persisting_l2, self.layers_buf.total_mapped_bytes) if self.use_apw else 0
+        if lib.cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, ctypes.c_size_t(want)) == 0:
+            self.persisting_l2_set = want
 
     def reset_workspace(self) -> None:
         """Zero persistent header + both 192 KiB ActSets on both dies."""
@@ -916,46 +776,24 @@ class GPT2124MRunner:
 
     def seed_step0(self, weights: dict[str, Any], token_id: int, pos: int) -> None:
         """Seed Die 0 ActSet[0] ONLY: ln_part[0] (48 pairs), h_buf[0] (768 F32), h_scaled[0] (768 BF16)."""
-        h = (weights["wte"][token_id].float() + weights["wpe"][pos].float()).contiguous()
-        h_np = np.ascontiguousarray(h.numpy(), dtype=np.float32)
-        h_u32 = h_np.view(np.uint32).copy()
-        h_u32[h_u32 == 0] = 0x80000000
-        h_sc = (h * weights["layers"][0]["ln_1_w"].float()).to(torch.bfloat16).contiguous()
-        h_sc_u16 = np.ascontiguousarray(h_sc.view(torch.uint16).numpy(), dtype=np.uint16).copy()
-        h_sc_u16[h_sc_u16 == 0] = 0x8000
-        h_16 = h_np.reshape(48, 16)
-        lnp = np.empty((48, 2), dtype=np.float32)
-        lnp[:, 0] = h_16.sum(axis=1)
-        lnp[:, 1] = (h_16 * h_16).sum(axis=1)
-        lnp_u32 = np.ascontiguousarray(lnp).view(np.uint32).copy()
-        lnp_u32[lnp_u32 == 0] = 0x80000000
+        lnp_u32, h_u32, h_sc_u16 = _build_seed_step0_arrays(weights, token_id, pos, self.hidden)
         base = self.rw0_buf.ptr + S124M_ACT_HEADER_BYTES
         self._cu.check(self._cu.cuMemcpyHtoD(base + 0x00100, lnp_u32.ctypes.data, lnp_u32.nbytes), "seed lnp[0]")
         self._cu.check(self._cu.cuMemcpyHtoD(base + 0x02000, h_u32.ctypes.data, h_u32.nbytes), "seed h_buf[0]")
-        self._cu.check(self._cu.cuMemcpyHtoD(base + 0x0f000, h_sc_u16.ctypes.data, h_sc_u16.nbytes), "seed h_sc[0]")
+        self._cu.check(self._cu.cuMemcpyHtoD(base + 0x0F000, h_sc_u16.ctypes.data, h_sc_u16.nbytes), "seed h_sc[0]")
         torch.cuda.synchronize()
 
     def load_prefix_kv(self, k_prefix: torch.Tensor, v_prefix: torch.Tensor) -> None:
         """Load `[n_layers, seq_len, 12, 64]` BF16 prefix K/V: Die 0 = L[0..half_l), Die 1 = L[half_l..n_layers)."""
         nl, seq_len, nh, hd = k_prefix.shape
         assert nl == self.n_layers and nh == self.n_head and hd == self.head_dim and seq_len <= self.max_ctx
-        from runtime import CUDA_MEMCPY2D, CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_HOST
-        dst_pitch = self.max_ctx * hd * 2
         for side, l0, l1, buf in ((0, 0, self.half_l, self.rw0_buf), (1, self.half_l, self.n_layers, self.rw1_buf)):
             k_s = k_prefix[l0:l1].permute(0, 2, 1, 3).to(torch.bfloat16).contiguous()
             v_s = v_prefix[l0:l1].permute(0, 2, 1, 3).to(torch.bfloat16).contiguous()
-            kv = torch.stack([k_s, v_s], dim=2).reshape(self.half_l * nh * 2, seq_len * hd)
-            kv_np = np.ascontiguousarray(kv.view(torch.uint8).cpu().numpy())
-            cp = CUDA_MEMCPY2D()
-            cp.srcMemoryType = CU_MEMORYTYPE_HOST
-            cp.srcHost = ctypes.c_void_p(kv_np.ctypes.data)
-            cp.srcPitch = seq_len * hd * 2
-            cp.dstMemoryType = CU_MEMORYTYPE_DEVICE
-            cp.dstDevice = buf.ptr + S124M_KV_OFFSET
-            cp.dstPitch = dst_pitch
-            cp.WidthInBytes = seq_len * hd * 2
-            cp.Height = self.half_l * nh * 2
-            self._cu.check(self._cu.cuMemcpy2DAsync(ctypes.byref(cp), None), f"load_prefix_kv(124m d{side})")
+            _copy_prefix_kv_2d(
+                self._cu, buf.ptr + S124M_KV_OFFSET, self.max_ctx, k_s, v_s, self.half_l * nh * 2, seq_len, hd,
+                f"load_prefix_kv(124m d{side})",
+            )
         torch.cuda.synchronize()
 
     def dump_hang_diagnostics(self) -> None:
@@ -965,8 +803,7 @@ class GPT2124MRunner:
             print(
                 f"[DIAG124 d{side}] all_done={int(hdr[0x100>>2])} td_arr={int(hdr[0x180>>2])} "
                 f"td_arr2={int(hdr[0x1c0>>2])} argmax_arr={hdr[(0x780>>2):(0x788>>2)].tolist()} "
-                f"both_dies={hdr[(0x800>>2):(0x808>>2)].tolist()} "
-                f"step_zero={hdr[(0x200>>2):(0x220>>2)].tolist()}",
+                f"both_dies={hdr[(0x800>>2):(0x808>>2)].tolist()} step_zero={hdr[(0x200>>2):(0x220>>2)].tolist()}",
                 flush=True,
             )
             for s in (0, 1):
@@ -974,7 +811,7 @@ class GPT2124MRunner:
                 ah = _dma_dump_range(self._cu, base, 0x80)
                 lnp = _dma_dump_range(self._cu, base + 0x00100, (2 * hl + 1) * 0x200)
                 qkv = _dma_dump_range(self._cu, base + 0x16000, hl * 0x1400)
-                att = _dma_dump_range(self._cu, base + 0x1e000, hl * 0x800)
+                att = _dma_dump_range(self._cu, base + 0x1E000, hl * 0x800)
                 mlp = _dma_dump_range(self._cu, base + 0x21000, hl * 0x1800)
                 lnp_nz = [int(np.count_nonzero(lnp[i * 128 : i * 128 + 96])) for i in range(2 * hl + 1)]
                 qkv_nz = [int(np.count_nonzero(qkv[l * 1280 : l * 1280 + 1152])) for l in range(hl)]
@@ -987,90 +824,37 @@ class GPT2124MRunner:
                 )
 
     def run(
-        self,
-        pos: int,
-        token_id: int,
-        n_steps: int,
-        grid: int | None = None,
-        mode: int = 0,
-        timeout_s: float = 10.0,
+        self, pos: int, token_id: int, n_steps: int, grid: int | None = None, mode: int = 0, timeout_s: float = 10.0
     ) -> tuple[list[int], torch.Tensor, float]:
-        num_sms = int(self.topo["num_sms"])
-        g = int(grid or num_sms)
-
-        p_w0 = ctypes.c_uint64(self.layers_buf.ptr0)
-        p_w1 = ctypes.c_uint64(self.layers_buf.ptr1)
-        p_lm0 = ctypes.c_uint64(self.lm0_ptr)
-        p_lm1 = ctypes.c_uint64(self.lm1_ptr)
-        p_aux = ctypes.c_uint64(self.aux_buf.ptr)
-        p_aux_offs = ctypes.c_uint64(self.aux_offs_buf.ptr)
-        p_rw0 = ctypes.c_uint64(self.rw0_buf.ptr)
-        p_rw1 = ctypes.c_uint64(self.rw1_buf.ptr)
-        p_sm = ctypes.c_uint64(self.sm_side_buf.ptr)
-        p_logits = ctypes.c_uint64(self.logits_t.data_ptr())
-        p_toks = ctypes.c_uint64(self.out_toks_t.data_ptr())
-        p_hl = ctypes.c_uint32(self.half_l)
-        p_lmt = ctypes.c_uint32(self.lm_tiles16)
-        p_mctx = ctypes.c_uint32(self.max_ctx)
-        p_pos = ctypes.c_uint32(int(pos))
-        p_tok = ctypes.c_uint32(int(token_id))
-        p_ns = ctypes.c_uint32(int(n_steps))
-        p_mode = ctypes.c_uint32(int(mode))
-
+        g = int(grid or self.topo["num_sms"])
+        u64 = [
+            ctypes.c_uint64(self.layers_buf.ptr0), ctypes.c_uint64(self.layers_buf.ptr1),
+            ctypes.c_uint64(self.lm0_ptr), ctypes.c_uint64(self.lm1_ptr),
+            ctypes.c_uint64(self.aux_buf.ptr), ctypes.c_uint64(self.aux_offs_buf.ptr),
+            ctypes.c_uint64(self.rw0_buf.ptr), ctypes.c_uint64(self.rw1_buf.ptr),
+            ctypes.c_uint64(self.sm_side_buf.ptr), ctypes.c_uint64(self.logits_t.data_ptr()),
+            ctypes.c_uint64(self.out_toks_t.data_ptr()),
+        ]
+        u32 = [ctypes.c_uint32(v) for v in (self.half_l, self.lm_tiles16, self.max_ctx, int(pos), int(token_id), int(n_steps), int(mode))]
         if self.engine == "bf16":
-            params = (ctypes.c_void_p * 18)(
-                ctypes.addressof(p_w0), ctypes.addressof(p_w1),
-                ctypes.addressof(p_lm0), ctypes.addressof(p_lm1),
-                ctypes.addressof(p_aux), ctypes.addressof(p_aux_offs),
-                ctypes.addressof(p_rw0), ctypes.addressof(p_rw1),
-                ctypes.addressof(p_sm), ctypes.addressof(p_logits), ctypes.addressof(p_toks),
-                ctypes.addressof(p_hl), ctypes.addressof(p_lmt),
-                ctypes.addressof(p_mctx), ctypes.addressof(p_pos), ctypes.addressof(p_tok),
-                ctypes.addressof(p_ns), ctypes.addressof(p_mode),
-            )
+            arg_objs = u64 + u32
         elif self.engine == "lm_f8":
             assert self.em0_buf is not None and self.em1_buf is not None
-            p_em0 = ctypes.c_uint64(self.em0_buf.ptr)
-            p_em1 = ctypes.c_uint64(self.em1_buf.ptr)
-            params = (ctypes.c_void_p * 20)(
-                ctypes.addressof(p_w0), ctypes.addressof(p_w1),
-                ctypes.addressof(p_lm0), ctypes.addressof(p_lm1),
-                ctypes.addressof(p_aux), ctypes.addressof(p_aux_offs),
-                ctypes.addressof(p_rw0), ctypes.addressof(p_rw1),
-                ctypes.addressof(p_sm), ctypes.addressof(p_logits), ctypes.addressof(p_toks),
-                ctypes.addressof(p_hl), ctypes.addressof(p_lmt),
-                ctypes.addressof(p_mctx), ctypes.addressof(p_pos), ctypes.addressof(p_tok),
-                ctypes.addressof(p_ns), ctypes.addressof(p_mode),
-                ctypes.addressof(p_em0), ctypes.addressof(p_em1),
-            )
+            arg_objs = u64 + u32 + [ctypes.c_uint64(self.em0_buf.ptr), ctypes.c_uint64(self.em1_buf.ptr)]
         else:
             assert self.em0_buf is not None and self.em1_buf is not None
-            p_em0 = ctypes.c_uint64(self.em0_buf.ptr)
-            p_em1 = ctypes.c_uint64(self.em1_buf.ptr)
-            params = (ctypes.c_void_p * 20)(
-                ctypes.addressof(p_w0), ctypes.addressof(p_w1),
-                ctypes.addressof(p_lm0), ctypes.addressof(p_lm1),
-                ctypes.addressof(p_em0), ctypes.addressof(p_em1),
-                ctypes.addressof(p_aux), ctypes.addressof(p_aux_offs),
-                ctypes.addressof(p_rw0), ctypes.addressof(p_rw1),
-                ctypes.addressof(p_sm), ctypes.addressof(p_logits), ctypes.addressof(p_toks),
-                ctypes.addressof(p_hl), ctypes.addressof(p_lmt),
-                ctypes.addressof(p_mctx), ctypes.addressof(p_pos), ctypes.addressof(p_tok),
-                ctypes.addressof(p_ns), ctypes.addressof(p_mode),
-            )
+            arg_objs = u64[:4] + [ctypes.c_uint64(self.em0_buf.ptr), ctypes.c_uint64(self.em1_buf.ptr)] + u64[4:] + u32
+        params = (ctypes.c_void_p * len(arg_objs))(*(ctypes.addressof(x) for x in arg_objs))
 
-        cfg = _CUlaunchConfigFull()
-        cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = g, 1, 1
-        cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = BLOCK_THREADS, 1, 1
-        cfg.sharedMemBytes = self.smem_bytes
-        cfg.hStream = None
-        attrs_list: list[_CUlaunchAttributeFull] = []
+        cfg = _CUlaunchConfigFull(
+            gridDimX=g, gridDimY=1, gridDimZ=1, blockDimX=BLOCK_THREADS, blockDimY=1, blockDimZ=1,
+            sharedMemBytes=self.smem_bytes, hStream=None,
+        )
+        attrs: list[_CUlaunchAttributeFull] = []
         if self.use_apw and self.persisting_l2_set > 0:
-            s0 = int(self.topo["side0_sms"])
-            s1 = int(self.topo["side1_sms"])
+            s0, s1 = int(self.topo["side0_sms"]), int(self.topo["side1_sms"])
             if self.layers_buf.total_mapped_bytes <= self.max_apw_size:
-                apw_base = self.layers_buf.ptr0
-                apw_bytes = self.layers_buf.total_mapped_bytes
+                apw_base, apw_bytes = self.layers_buf.ptr0, self.layers_buf.total_mapped_bytes
             elif mode == 0 and self.engine == "f8c12":
                 d0_skip, d1_end = compute_exact_mirror_apw(
                     self.half_l, self.lm_tiles16, s0, s1, 21, 18432, include_lm=True, schedule=self.apw_schedule
@@ -1092,70 +876,17 @@ class GPT2124MRunner:
             apw_attr.value.accessPolicyWindow.num_bytes = int(apw_bytes)
             apw_attr.value.accessPolicyWindow.hitRatio = float(self.apw_hit_ratio)
             apw_attr.value.accessPolicyWindow.hitProp = CU_ACCESS_PROPERTY_PERSISTING
-            # For f8c12 (zero-DRAM entire model), keep em/aux/ActState/KV in normal L2 instead of streaming.
             apw_attr.value.accessPolicyWindow.missProp = (
                 CU_ACCESS_PROPERTY_NORMAL if self.engine == "f8c12" else CU_ACCESS_PROPERTY_STREAMING
             )
-            attrs_list.append(apw_attr)
+            attrs.append(apw_attr)
         if self.cluster_size > 1:
             assert g % self.cluster_size == 0, f"grid={g} not divisible by cluster_size={self.cluster_size}"
-            cl_attr = _CUlaunchAttributeFull()
-            cl_attr.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
-            cl_attr.value.clusterDim.x = self.cluster_size
-            cl_attr.value.clusterDim.y = 1
-            cl_attr.value.clusterDim.z = 1
-            attrs_list.append(cl_attr)
-        if attrs_list:
-            arr = (_CUlaunchAttributeFull * len(attrs_list))(*attrs_list)
-            cfg.attrs = arr
-            cfg.numAttrs = len(attrs_list)
-        else:
-            arr = None
-            cfg.attrs = None
-            cfg.numAttrs = 0
-        cfg_p = ctypes.cast(ctypes.byref(cfg), ctypes.POINTER(CUlaunchConfig))
-
-        e0 = torch.cuda.Event(enable_timing=True)
-        e1 = torch.cuda.Event(enable_timing=True)
-        e0.record()
-        self._cu.check(self._cu.cuLaunchKernelEx(cfg_p, self._fn, params, None), "cuLaunchKernelEx(124m)")
-        e1.record()
-        t0 = time.monotonic()
-        while not e1.query():
-            if time.monotonic() - t0 > timeout_s:
-                print(f"[WATCHDOG124] kernel still running after {timeout_s:.1f}s; dumping...", flush=True)
-                self.dump_hang_diagnostics()
-                raise TimeoutError(f"Kernel hung > {timeout_s}s")
-            time.sleep(0.002)
-        torch.cuda.synchronize()
-        total_us = float(e0.elapsed_time(e1) * 1000.0)
-        toks = self.out_toks_t[:n_steps].cpu().tolist()
-        return toks, self.logits_t.detach().cpu().clone(), total_us
-
-    def read_profile_trace(self) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        n_phases = 4 * self.half_l + 1
-        for side, buf in ((0, self.rw0_buf), (1, self.rw1_buf)):
-            raw = _dma_dump_range(self._cu, buf.ptr + 0x900, 0x700)
-            out[side] = {
-                "t_flag": raw[0 : n_phases * 2 : 2].astype(np.int64),
-                "t_copy": raw[1 : n_phases * 2 : 2].astype(np.int64),
-                "t_end": int(raw[(0xf80 - 0x900) >> 2]),
-                "step_ts": raw[(0xfa0 - 0x900) >> 2 : (0xfe8 - 0x900) >> 2].astype(np.uint32).copy(),
-            }
-        return out
+            attrs.append(_make_cluster_attr(CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, self.cluster_size))
+        return _launch_and_wait(self, cfg, params, attrs, n_steps, timeout_s, "124")
 
     def close(self) -> None:
-        if getattr(self, "max_persisting_l2", 0) > 0:
-            try:
-                self.set_apw(False)
-            except Exception:
-                pass
-        if getattr(self, "_mod", None) and self._mod.value:
-            self._cu.cuModuleUnload(self._mod)
-            self._mod = ctypes.c_void_p()
-        for name in ("layers_buf", "lm0_buf", "lm1_buf", "em0_buf", "em1_buf",
-                     "aux_buf", "aux_offs_buf", "rw0_buf", "rw1_buf", "sm_side_buf"):
-            b = getattr(self, name, None)
-            if b is not None:
-                b.free()
+        _close_runner(self, (
+            "layers_buf", "lm0_buf", "lm1_buf", "em0_buf", "em1_buf",
+            "aux_buf", "aux_offs_buf", "rw0_buf", "rw1_buf", "sm_side_buf",
+        ))
