@@ -573,10 +573,17 @@ def test_compute_exact_mirror_apw() -> None:
     assert d0_bf == 23592960 and d1_bf == 63160320, f"bf16 APW mismatch: {d0_bf}, {d1_bf}"
     d0_f8, d1_f8 = compute_exact_mirror_apw(6, 1571, 78, 70, 24, 18432, include_lm=True)
     assert d0_f8 == 26210304 and d1_f8 == 63664128, f"f8c12 APW mismatch: {d0_f8}, {d1_f8}"
+    for sched in ("attn48", "ovl_fc48"):
+        for s0, s1 in ((78, 70), (76, 72), (74, 74)):
+            d0_s, d1_e = compute_exact_mirror_apw(6, 1571, s0, s1, 16, 24576, include_lm=False, schedule=sched)
+            # DualDieContigBuffer aligns each die to 2 MiB (84,934,656 -> 85,983,232 B)
+            aligned_die = ((6 * 576 * 24576 + (2 << 20) - 1) // (2 << 20)) * (2 << 20)
+            span = (aligned_die + d1_e) - d0_s
+            assert span <= 128 * 1024 * 1024, f"{sched} ({s0},{s1}): span={span} > 128 MiB"
     print(
         f"PASS: compute_exact_mirror_apw matches B200 78/70 SKU "
         f"(bf16={d0_bf/1048576:.3f}/{d1_bf/1048576:.3f} MiB, "
-        f"f8c12={d0_f8/1048576:.3f}/{d1_f8/1048576:.3f} MiB)"
+        f"f8c12={d0_f8/1048576:.3f}/{d1_f8/1048576:.3f} MiB; attn48/ovl_fc48 <= 128 MiB)"
     )
 
 

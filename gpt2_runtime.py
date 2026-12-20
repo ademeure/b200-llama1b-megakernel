@@ -68,10 +68,15 @@ class _CUaccessPolicyWindow(ctypes.Structure):
     ]
 
 
+class _CUlaunchClusterDim(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_uint32), ("y", ctypes.c_uint32), ("z", ctypes.c_uint32)]
+
+
 class _CUlaunchAttributeValueFull(ctypes.Union):
     _fields_ = [
         ("pad", ctypes.c_ubyte * 64),
         ("accessPolicyWindow", _CUaccessPolicyWindow),
+        ("clusterDim", _CUlaunchClusterDim),
     ]
 
 
@@ -260,7 +265,7 @@ class GPT2XLRunner:
         max_ctx: int = 1024,
         pf_window_units: int | None = None,
         allow_unplaced: bool = False,
-        cluster_size: int = 2,
+        cluster_size: int = 4,
     ) -> None:
         if engine not in ("bf16", "f8c12"):
             raise ValueError(f"Unknown engine {engine!r}")
@@ -661,24 +666,46 @@ def compute_exact_mirror_apw(
     p_tier: int,
     stage_bytes: int,
     include_lm: bool,
+    schedule: str = "orig",
 ) -> tuple[int, int]:
     """Simulate exact static my_rank stage assignment to return 4 KiB-aligned `(d0_skip, d1_end)`."""
+    if schedule not in ("orig", "ovl", "attn48", "ovl_fc48", "attn48_fc48"):
+        raise ValueError(f"Unknown APW schedule {schedule!r}")
+
     def _stages_for_die(s_die: int) -> list[list[int]]:
         out: list[list[int]] = []
         for r in range(s_die):
             st: list[int] = []
             for l in range(half_l):
                 base = l * 576
-                t = r
-                while t < 144:
-                    st.append(base + t)
-                    t += s_die
+                if schedule == "orig":
+                    t = r
+                    while t < 144:
+                        st.append(base + t)
+                        t += s_die
+                elif schedule in ("ovl", "ovl_fc48"):
+                    if r < 12:
+                        st.append(base + r)
+                    else:
+                        t = r
+                        while t < 144:
+                            st.append(base + t)
+                            t += s_die - 12
+                else:
+                    t0 = (r - 48) if r >= 48 else (r + s_die - 48)
+                    if t0 < 12:
+                        st.append(base + t0)
+                    else:
+                        t = t0
+                        while t < 144:
+                            st.append(base + t)
+                            t += s_die - 12
                 if r < 48:
                     st.append(base + 144 + r)
-                t = r
-                while t < 192:
-                    st.append(base + 192 + t)
-                    t += s_die
+                fc_t = ((r - 48) if r >= 48 else (r + s_die - 48)) if schedule.endswith("_fc48") else r
+                while fc_t < 192:
+                    st.append(base + 192 + fc_t)
+                    fc_t += s_die
                 if r < 48:
                     db = base + 384 + 4 * r
                     st.extend([db, db + 1, db + 2, db + 3])
@@ -712,8 +739,9 @@ class GPT2124MRunner:
         cubin_path: Path | None = None,
         max_ctx: int = 1024,
         allow_unplaced: bool = False,
-        use_apw: bool = False,
+        use_apw: bool = True,
         apw_hit_ratio: float = 1.0,
+        cluster_size: int | None = None,
     ) -> None:
         if engine not in ("bf16", "f8c12", "lm_f8"):
             raise ValueError(f"Unknown engine {engine!r}")
@@ -735,6 +763,12 @@ class GPT2124MRunner:
         cu = _get_driver()
         self._cu = cu
         self.sm_side_bytes, self.placed, self.topo = detect_b200_topology(allow_unplaced=allow_unplaced)
+        self.cluster_size = (
+            int(cluster_size) if cluster_size is not None else (2 if engine in ("bf16", "lm_f8") else 1)
+        )
+        if self.cluster_size > 1 and int(self.topo.get("num_sms", 0)) % self.cluster_size != 0:
+            self.cluster_size = 1
+        self.apw_schedule = "attn48" if engine == "bf16" else ("ovl_fc48" if engine == "lm_f8" else "orig")
         dom0 = 0 if self.placed else None
         dom1 = 1 if self.placed else None
         if self.placed and int(self.topo.get("side0_sms", 0)) < int(self.topo.get("side1_sms", 0)):
@@ -828,6 +862,11 @@ class GPT2124MRunner:
             cu.cuFuncSetAttribute(self._fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, S124M_SMEM_BYTES),
             "cuFuncSetAttribute(smem)",
         )
+        if self.cluster_size > 1:
+            cu.check(
+                cu.cuFuncSetAttribute(self._fn, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1),
+                "cuFuncSetAttribute(cluster)",
+            )
         self.reset_workspace()
 
     def set_apw(self, use_apw: bool, hit_ratio: float = 1.0) -> None:
@@ -1007,7 +1046,7 @@ class GPT2124MRunner:
         cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = BLOCK_THREADS, 1, 1
         cfg.sharedMemBytes = S124M_SMEM_BYTES
         cfg.hStream = None
-        attr = _CUlaunchAttributeFull()
+        attrs_list: list[_CUlaunchAttributeFull] = []
         if self.use_apw and self.persisting_l2_set > 0:
             s0 = int(self.topo["side0_sms"])
             s1 = int(self.topo["side1_sms"])
@@ -1016,31 +1055,44 @@ class GPT2124MRunner:
                 apw_bytes = self.layers_buf.total_mapped_bytes
             elif mode == 0 and self.engine == "f8c12":
                 d0_skip, d1_end = compute_exact_mirror_apw(
-                    self.half_l, self.lm_tiles16, s0, s1, 24, 18432, include_lm=True
+                    self.half_l, self.lm_tiles16, s0, s1, 24, 18432, include_lm=True, schedule=self.apw_schedule
                 )
                 apw_base = self.layers_buf.ptr0 + d0_skip
                 apw_bytes = min((self.layers_buf.ptr1 + d1_end) - apw_base, self.max_apw_size)
             elif mode == 0:
                 d0_skip, d1_end = compute_exact_mirror_apw(
-                    self.half_l, self.lm_tiles16, s0, s1, 16, 24576, include_lm=False
+                    self.half_l, self.lm_tiles16, s0, s1, 16, 24576, include_lm=False, schedule=self.apw_schedule
                 )
                 apw_base = self.layers_buf.ptr0 + d0_skip
                 apw_bytes = min((self.layers_buf.ptr1 + d1_end) - apw_base, self.max_apw_size)
             else:
                 apw_base = self.layers_buf.ptr0
                 apw_bytes = min(self.layers_buf.total_mapped_bytes, self.max_apw_size)
-            attr.id = CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW
-            attr.value.accessPolicyWindow.base_ptr = ctypes.c_void_p(apw_base)
-            attr.value.accessPolicyWindow.num_bytes = int(apw_bytes)
-            attr.value.accessPolicyWindow.hitRatio = float(self.apw_hit_ratio)
-            attr.value.accessPolicyWindow.hitProp = CU_ACCESS_PROPERTY_PERSISTING
+            apw_attr = _CUlaunchAttributeFull()
+            apw_attr.id = CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW
+            apw_attr.value.accessPolicyWindow.base_ptr = ctypes.c_void_p(apw_base)
+            apw_attr.value.accessPolicyWindow.num_bytes = int(apw_bytes)
+            apw_attr.value.accessPolicyWindow.hitRatio = float(self.apw_hit_ratio)
+            apw_attr.value.accessPolicyWindow.hitProp = CU_ACCESS_PROPERTY_PERSISTING
             # For f8c12 (zero-DRAM entire model), keep em/aux/ActState/KV in normal L2 instead of streaming.
-            attr.value.accessPolicyWindow.missProp = (
+            apw_attr.value.accessPolicyWindow.missProp = (
                 CU_ACCESS_PROPERTY_NORMAL if self.engine == "f8c12" else CU_ACCESS_PROPERTY_STREAMING
             )
-            cfg.attrs = ctypes.pointer(attr)
-            cfg.numAttrs = 1
+            attrs_list.append(apw_attr)
+        if self.cluster_size > 1:
+            assert g % self.cluster_size == 0, f"grid={g} not divisible by cluster_size={self.cluster_size}"
+            cl_attr = _CUlaunchAttributeFull()
+            cl_attr.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+            cl_attr.value.clusterDim.x = self.cluster_size
+            cl_attr.value.clusterDim.y = 1
+            cl_attr.value.clusterDim.z = 1
+            attrs_list.append(cl_attr)
+        if attrs_list:
+            arr = (_CUlaunchAttributeFull * len(attrs_list))(*attrs_list)
+            cfg.attrs = arr
+            cfg.numAttrs = len(attrs_list)
         else:
+            arr = None
             cfg.attrs = None
             cfg.numAttrs = 0
         cfg_p = ctypes.cast(ctypes.byref(cfg), ctypes.POINTER(CUlaunchConfig))

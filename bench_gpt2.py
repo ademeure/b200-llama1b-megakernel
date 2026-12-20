@@ -219,7 +219,7 @@ def run_single_process(
         arm_meta[eng] = {
             "cubin_sha256": mk.cubin_sha256,
             "placed": mk.placed,
-            "cluster_size": int(mk.topo.get("cluster_size", 1)),
+            "cluster_size": int(getattr(mk, "cluster_size", mk.topo.get("cluster_size", 1))),
             "topology": mk.topo,
             "raw_weight_bytes": int(packed["meta"]["raw_weight_bytes"]),
             "bits_per_weight": float(packed["meta"]["bits_per_weight"]),

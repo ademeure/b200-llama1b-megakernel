@@ -6,20 +6,20 @@
 // MUFU.TANH, proj biases with o_b/down_b added ONCE post-AllReduce) on a SINGLE NVIDIA B200 GPU (dual-die package,
 // N=2 Megatron-TP: Die 0 = 13 heads [QKV M=2496, O K=832], Die 1 = 12 heads [QKV M=2304, O K=768], 0.00% HBM padding).
 //
-// VERIFIED 1x NVIDIA B200 (Dual-Die Single-GPU, sm_100a) — Pass 7X (148 CTAs, cluster=[4,1,1], pf=896):
-//   Workload             Latency        Throughput    Raw HBM3e BW   Notes
+// VERIFIED 1x NVIDIA B200 (Dual-Die Single-GPU, sm_100a, 78/70 SKU, 148 CTAs, cl=4, pf=896, 5w+10t):
+//   Workload             Latency        Throughput    Equiv. Raw BW  Notes
 //   ------------------  ------------   ------------   ------------   --------------------------------------------------
-//   c32_s16  (pos=32)   481.66 us/tok  2,076 tok/s    6.457 TB/s     s1=476.51 us; NCU 99.65% wt, 50.59% L2, 1.07% Ic
-//   c32_s127 (pos=32)   492.29 us/tok  2,031 tok/s    6.317 TB/s     s1=476.10 us; 1965 MHz, 562 W, 0x0 throttle
-//   NCU (c32_s16): 3.1209 GB/tok DRAM read vs 3.10999 GB weights (99.65% pure weights), 1.52 MB/tok write,
-//                  50.59% L2 hit, 77.79% long_scoreboard, 12.10% wait, 1.07% no_instruction, 0.00% lg/mio throttle.
+//   c32_s16  (pos=32)   483.15 us/tok  2,069.8 tok/s  6.437 TB/s     NCU: 3120.25 MB/st, 6.270 TB/s (76.7%), L2=50.6%
+//   c32_s127 (pos=32)   492.48 us/tok  2,030.5 tok/s  6.315 TB/s     cl=4 parallel W15; 0 spills; REG:93; 2721 insns
+//   c512_s16 (pos=512)  544.03 us/tok  1,838.1 tok/s  5.717 TB/s     NCU c32_s16: 99.67% pure weights, no_inst=1.01%
+//   c896_s127 (pos=896) 592.59 us/tok  1,687.5 tok/s  5.248 TB/s     long-context verified (max_ctx=1024, diff=0.0)
 //
-// Pass 7X Architecture (Single bare `__sass__` block, 0 CUDA fallback, 0 spills, 0 pin overrides, REG:93):
+// Pass 8F-Part2 Architecture (Single bare `__sass__` block, 0 CUDA fallback, 0 spills, 0 pin overrides, REG:93):
 //   - Q-first Split-QKV [Q_all, K_all, V_all] (0% extra bytes) + Phase 4 W8 K_cur/V_cur fold & KV STG off O's path
 //   - Dynamic deadlock-free task order: [ATTN, Q, KV] for n_splits<=3; [Q, ATTN, KV] for n_splits>=4 (70-SM safe!)
 //   - Local-First 832/768 K-split (0.00% HBM padding, exact 3,109,990,400 B): D0 [0..831], D1 [832..1599]
 //   - Unified kWS=8 TMEM A-ring (8 x 56 = 448 cols; D=4 x 16 = 64 cols) with odd-stage parity & 1 REDG/task
-//   - 2x2 sub-pair cl=4 W15 STAS.128 ({0<->1},{2<->3} for QKV/FC/LM; 4-way for DOWN; rank 1/3 ln_part STAS.64)
+//   - cl=4 parallel W15 activation broadcast (preferred cluster=4, fallback=2) + 2x2 sub-pair STAS.128/STAS.64
 //   - Zero-sleep tight polling + W15 tgate bypass, hoisted cgb LDG.E.64 before d_full, early LM tq_take at W0..7 entry
 //   - W13 KV Cache 2D TMA L2 co-prefetch (max_cur_pos >= 128, 8 KiB K + 8 KiB V -> +0x15800 sink) + early LM pf ramp
 //
@@ -1318,10 +1318,6 @@ gpt2_xl_bf16_mk(
     UISETP.NE.U32.AND UP4, UPT, UR56, 0x1, UP5          // cl>1 && !O (both cl=2 & cl=4 poll O independently!)
     @UP4 UMOV UR32, UR26                                // Rank r polls chunks r, r+cl, ...
     @UP4 UMOV UR57, UR27
-    UISETP.EQ.U32.AND UP6, UPT, UR27, 0x4, !UP1         // is_subpair = (cl==4 && !O && !DOWN)
-    UPLOP3.LUT UP6, UPT, UP6, UP3, UPT, 0x30, 0x0
-    @UP6 ULOP3.LUT UR32, UR26, 0x1, URZ, 0xc0, !UPT     // sub-pair k_start = rank & 1 (0 or 1)
-    @UP6 UMOV UR57, 0x2                                 // sub-pair k_step = 2 (1 chunk/rank!)
     UISETP.GE.U32.AND UP6, UPT, UR32, UR58, UPT         // Extra ranks (e.g. R2/R3 on QKV/FC/LM, R1..3 on cl4 O)
     BRA.U UP6, xl_w15_after_chunks
 
@@ -1383,15 +1379,6 @@ gpt2_xl_bf16_mk(
     USHF.L.U32 UR38, UR46, 0x4, URZ                     // tx_bytes = count_u128 << 4
     ULOP3.LUT UR12, UR41, 0x00ffffff, URZ, 0xc0, !UPT   // Rank-0 base &act_full
     MOV R25, UR38
-    UISETP.EQ.U32.AND UP4, UPT, UR27, 0x4, !UP1         // is_subpair?
-    UPLOP3.LUT UP4, UPT, UP4, UP3, UPT, 0x30, 0x0
-    BRA.U !UP4, xl_w15_tx_all
-    ULOP3.LUT UR13, UR26, 0x1, URZ, 0x3c, !UPT          // single peer = rank ^ 1
-    USHF.L.U32 UR39, UR13, 0x18, URZ
-    UIADD3 UR39, UPT, UPT, UR12, UR39, URZ
-    MOV R41, UR39
-    @P4 SYNCS.ARRIVE.TRANS64.RED RZ, [R41+URZ], R25
-    BRA.U xl_w15_cl1_no_tx
     xl_w15_tx_all:
     UMOV UR13, URZ
     xl_w15_tx_bcast:
@@ -1453,20 +1440,6 @@ gpt2_xl_bf16_mk(
     BRA.U !UP6, xl_w15_skip_stas
     LOP3.LUT R42, R27, 0x00ffffff, RZ, 0xc0, !PT        // Rank-0 base smem_dst
     ULOP3.LUT UR12, UR41, 0x00ffffff, URZ, 0xc0, !UPT   // Rank-0 base &act_full (keep R41 valid!)
-    UISETP.EQ.U32.AND UP4, UPT, UR27, 0x4, !UP1         // is_subpair?
-    UPLOP3.LUT UP4, UPT, UP4, UP3, UPT, 0x30, 0x0
-    BRA.U !UP4, xl_w15_stas_all
-    ULOP3.LUT UR13, UR26, 0x1, URZ, 0x3c, !UPT          // single peer = rank ^ 1
-    USHF.L.U32 UR39, UR13, 0x18, URZ
-    MOV R40, UR39
-    IADD3 R40, R42, R40, RZ
-    UIADD3 UR39, UPT, UPT, UR12, UR39, URZ
-    MOV R41, UR39
-    @P0 STAS.128 [R40.64], R48
-    @P1 STAS.128 [R40.64+0x200], R52
-    @P2 STAS.128 [R40.64+0x400], R56
-    @P3 STAS.128 [R40.64+0x600], R60
-    BRA.U xl_w15_skip_stas
     xl_w15_stas_all:
     UMOV UR13, URZ
     xl_w15_stas_bcast:
@@ -1537,12 +1510,10 @@ gpt2_xl_bf16_mk(
     //    cl==2: Rank 0 reduces ln_part; cl==4: Rank 2 reduces ln_part in parallel with Rank 0/1!
     ULOP3.LUT UP6, URZ, UR56, 0x1, URZ, 0xc0, !UPT      // sub & 1 != 0 (O or DOWN)?
     BRA.U UP6, xl_w15_after_ln_st
-    UISETP.EQ.U32.AND UP6, UPT, UR27, 0x4, UPT          // cl==4: rank 1 & 3 reduce (96-u128 side)
-    ULOP3.LUT UR36, UR26, 0x1, URZ, 0xc0, !UPT          // rank & 1
-    UISETP.EQ.U32.AND UP4, UPT, UR36, URZ, UP6          // cl==4 && even rank -> skip!
-    UISETP.NE.U32.AND UP6, UPT, UR26, URZ, !UP6         // cl==2 && rank!=0 -> skip!
-    UPLOP3.LUT UP6, UPT, UP4, UP6, UPT, 0xfc, 0x0
-    UPLOP3.LUT UP6, UPT, UP6, UP5, UPT, 0xc0, 0x0       // guard by cl>1
+    UISETP.EQ.U32.AND UP6, UPT, UR27, 0x4, UPT          // cl==4: ONLY Rank 2 reduces ln_part (at t=0!)
+    UMOV UR36, URZ                                      // expected ln_rank: 0 for cl==1/2
+    @UP6 UMOV UR36, 0x2                                 // expected ln_rank: 2 for cl==4
+    UISETP.NE.U32.AND UP6, UPT, UR26, UR36, UPT         // rank != expected_ln_rank -> skip!
     BRA.U UP6, xl_w15_after_ln_st
     USHF.L.U32 UR48, UR55, 0x1, URZ                     // ln_idx = 2*l (or 2*nl when is_lm!)
     @UP2 UIADD3 UR48, UPT, UPT, UR48, 0x1, URZ          // FC: 2*l + 1
@@ -1612,17 +1583,6 @@ gpt2_xl_bf16_mk(
     ULOP3.LUT UR36, UR36, 0x00ffffff, URZ, 0xc0, !UPT   // Rank-0 base &ln_st_smem[slot_idx]
     ULOP3.LUT UR37, UR37, 0x00ffffff, URZ, 0xc0, !UPT   // Rank-0 base &ln_st_ready[slot_idx]
     MOV R29, 0x8                                        // expect_tx = 8 B ({s, neg_t})
-    UISETP.EQ.U32.AND UP4, UPT, UR27, 0x4, UPT          // cl==4: send ONLY to rank ^ 1
-    BRA.U !UP4, xl_w15_ln_all
-    ULOP3.LUT UR13, UR26, 0x1, URZ, 0x3c, !UPT
-    USHF.L.U32 UR39, UR13, 0x18, URZ
-    UIADD3 UR12, UPT, UPT, UR36, UR39, URZ
-    MOV R80, UR12
-    UIADD3 UR12, UPT, UPT, UR37, UR39, URZ
-    MOV R81, UR12
-    @P4 SYNCS.ARRIVE.TRANS64.RED RZ, [R81+URZ], R29
-    @P4 STAS.64 [R80.64], R46
-    BRA.U xl_w15_after_ln_st
     xl_w15_ln_all:
     UMOV UR13, URZ
     xl_w15_ln_bcast:
@@ -1711,7 +1671,7 @@ gpt2_xl_bf16_mk(
     VOTE.ANY R33, PT, P6                                // save bitmask of lanes with ANY failing vec before P6 write
     VOTE.ANY R32, PT, P0                                // bitmask of lanes with failing vec0 (first 512 B)
     ISETP.EQ.U32.AND P6, PT, R32, 0xffffffff, PT        // ALL 32 lanes of vec0 still 0?
-    @!P6 BRA.U.ANY xl_w15_backoff_prog                  // vec0 started arriving -> progressive capture!
+    @!P6 BRA.U.ANY xl_w15_poll_4vec                     // vec0 started arriving -> immediate re-poll!
     ISETP.EQ.U32.AND P6, PT, R17, RZ, PT                // Lane 0 polls vec0[0] (tile 0 — earliest to finish!)
     xl_w15_backoff_1vec:
     @P6 LDG.E.128.STRONG.GPU R32, [R24.U32+UR10]
@@ -1719,11 +1679,6 @@ gpt2_xl_bf16_mk(
     @P6 VIMNMX3.U16x2 R32, R32, 0x10001, R35, PT
     @P6 ISETP.NE.U32.AND P6, PT, R32, 0x10001, P6
     @P6 BRA.U.ANY xl_w15_backoff_1vec
-    BRA.U xl_w15_poll_4vec
-    xl_w15_backoff_prog:
-    POPC R33, R33                                       // count of unfinished lanes (1..32)
-    ISETP.LE.U32.AND P6, PT, R33, 0x8, PT               // <= 8 failing lanes: immediate re-poll
-    @P6 BRA.U.ANY xl_w15_poll_4vec
     BRA.U xl_w15_poll_4vec
 
     // =================================================================================================================

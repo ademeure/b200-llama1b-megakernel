@@ -289,7 +289,7 @@ def main() -> None:
         mk = runner_cls(packed, engine=args.engine, max_ctx=max_ctx, allow_unplaced=args.allow_unplaced)
         print(
             f"[ready] {gpt2_spec_name}/{args.engine} cubin={mk.cubin_sha256[:12]} placed={mk.placed} "
-            f"bpw={packed['meta']['bits_per_weight']} topo={mk.topo}",
+            f"cluster={getattr(mk, 'cluster_size', 1)} bpw={packed['meta']['bits_per_weight']} topo={mk.topo}",
             file=sys.stderr,
         )
         try:
