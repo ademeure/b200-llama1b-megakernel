@@ -219,12 +219,12 @@ AUX_OFF_KEYS = (
     "lm_cgb_d0", "lm_cgb_d1",
 )
 
-XL_SMEM_BYTES_BY_ENGINE = {"bf16": 0x28000, "f8c12": 0x28000}  # 160 KiB both (HMMA attn_smem[4][16 KiB])
-XL_SMEM_BYTES = 0x28000
+XL_SMEM_BYTES_BY_ENGINE = {"bf16": 0x30000, "f8c12": 0x30000}  # 192 KiB both (6-slot double-buffered HMMA)
+XL_SMEM_BYTES = 0x30000
 XL_ACT_HEADER_BYTES = 0x1000
 XL_ACT_SET_STRIDE = 0x2e0000
 XL_KV_OFFSET = 0x5d0000
-XL_DEFAULT_PF_WIN = {"bf16": 896, "f8c12": 640}
+XL_DEFAULT_PF_WIN = {"bf16": 1024, "f8c12": 1024}
 
 
 def _dma_dump_range(cu: Any, dev_ptr: int, nbytes: int) -> np.ndarray:
@@ -768,7 +768,7 @@ class GPT2124MRunner:
         )
         if self.cluster_size > 1 and int(self.topo.get("num_sms", 0)) % self.cluster_size != 0:
             self.cluster_size = 1
-        self.apw_schedule = "attn48" if engine == "bf16" else ("ovl_fc48" if engine == "lm_f8" else "orig")
+        self.apw_schedule = "attn48" if engine in ("bf16", "lm_f8") else "orig"
         dom0 = 0 if self.placed else None
         dom1 = 1 if self.placed else None
         if self.placed and int(self.topo.get("side0_sms", 0)) < int(self.topo.get("side1_sms", 0)):

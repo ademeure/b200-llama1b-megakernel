@@ -21,10 +21,11 @@
 //   - Cold direct-TMEM dirty-mask escape patcher (UBMSK.W, zero skipped escapes) + F8C12 STEP_END embed decode.
 //   - 111/111 SMSP yield (Y) unpack; REG:126 STACK:0 LOCAL:0; 0 overridden pin warnings; lea_0211=0.
 //
-// VERIFIED 1x B200 (Dual-Die Single-GPU, openai-community/gpt2 12L, 12.0267 bpw = 185.73 MB vs 247.09 MB BF16):
-//   - c32_s16 = 138.82 us (7,204 tok/s, 1.780 TB/s eq. raw) | c32_s127 = 145.28 us (6,883 tok/s, 1.701 TB/s eq. raw)
-//   - Real NCU (--clock-control none): s16=29.72 MB/step, steady-state (s48-s16)/32=32.51 MB/step (-60.4% vs BF16
-//     82.12 MB/step), L2 hit=81.9%, DRAM BW=2.56%, no_inst=0.57%; eq=True max_diff=0.000000 vs BF16.
+// VERIFIED 1x B200 (Dual-Die Single-GPU, 78/70 SKU, cl=1, 5w+10t, 12.0267 bpw = 185.73 MB, 2,492/2,508 insns):
+//   c32_s16=140.51us (7,116.8 tok/s, 1.758 TB/s eq) | c32_s127=146.86us (6,809.2 tok/s, 1.682 TB/s eq)
+//   c512_s16=159.58us (6,266.6 tok/s, 1.548 TB/s eq) | c896_s127=169.17us (5,911.1 tok/s, 1.461 TB/s eq)
+//   NCU SS (s48-s16)/32: 23.17 MB/st (-73.1% vs bf16 86.11 MB/st!), 0.166 TB/s actual (2.28%), L2=84.49%, no_inst=0.58%
+//   Pass 9 opts: Split-K MHA (up to 5 splits) + 2-tile pipelined LM; chat --verify: 146.02us (6,848.3 tok/s)
 //
 // KERNEL ABI (c[0x0], 20 params, verified via cuobjdump on sm_100a):
 //   0x380:w0  0x388:w1  0x390:lm0  0x398:lm1  0x3a0:em0  0x3a8:em1  0x3b0:aux  0x3b8:aux_offs
@@ -336,7 +337,10 @@ gpt2_124m_f8c12_mk(
     UISETP.EQ.U32.AND UP0, UPT, UR47, 0x1, UPT          // KIND_ATTN
     BRA.U UP0, f8_w07_check_attn12
     UISETP.NE.U32.AND UP4, UPT, UR52, URZ, UPT          // UP4 = (step > 0) (preserved across patch_escapes!)
-    UMOV UR31, UR50                                     // stages remaining (1 or 4)
+    UMOV UR31, UR50                                     // stages remaining (1, 4, or n_lm_tiles)
+    UISETP.EQ.U32.AND UP0, UPT, UR47, 0x5, UPT
+    UMOV UR60, 0x1                                      // layer stage stride = 1
+    @UP0 UMOV UR60, UR6                                 // LM stage stride = die_sms
     UIMAD UR54, UR20, 0x30, URZ                         // UR54 = dynamic a_col = my_set * 48 (persistent!)
     ULEA UR34, UR20, UR16, 0x3                          // UR34 = &a_full[my_set] (persistent!)
 
@@ -551,10 +555,10 @@ gpt2_124m_f8c12_mk(
     IMAD.WIDE.U32 R30, R30, 0x4, R122                   // &esc_pool_own[esc_off + lane]
     @P0 LDG.E R28, desc[UR42][R30.64] {S1 W1 R- B-}     // Prefetch escape batch (W1) during unpack!
     // Unpack Block 0 (low=R32..39, nib=R56..59 -> R80..95; dual-pipe interleaved!).
-    LOP3.LUT R71, R56, 0x87878787, RZ, 0xc0, !PT {S2 Y W- R- B2}  // wait Block 0 (W2)
-    LOP3.LUT R72, R57, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    LOP3.LUT R73, R58, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    LOP3.LUT R74, R59, 0x87878787, RZ, 0xc0, !PT {S2 Y}
+    LOP3.LUT R71, R56, 0x87878787, RZ, 0xc0, !PT {S1 Y W- R- B2}  // wait Block 0 (W2)
+    LOP3.LUT R72, R57, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R73, R58, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R74, R59, 0x87878787, RZ, 0xc0, !PT {S1 Y}
     SHF.R.W.U32 R56, R56, 0x4, R56 {S1 Y W- R- B5}          // drain step-0 STS/STTM R5 (0 cy on step >= 1)
     IMAD.IADD R71, R70, 0x1, R71 {S1 Y}
     SHF.R.W.U32 R57, R57, 0x4, R57 {S1 Y}
@@ -564,13 +568,13 @@ gpt2_124m_f8c12_mk(
     LOP3.LUT R75, R56, 0x87878787, RZ, 0xc0, !PT {S1 Y}
     IMAD.IADD R74, R70, 0x1, R74 {S1 Y}
     SHF.R.W.U32 R59, R59, 0x4, R59 {S2 Y}
-    LOP3.LUT R76, R57, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    LOP3.LUT R77, R58, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    LOP3.LUT R78, R59, 0x87878787, RZ, 0xc0, !PT {S2 Y}
+    LOP3.LUT R76, R57, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R77, R58, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R78, R59, 0x87878787, RZ, 0xc0, !PT {S1 Y}
     // Interleave HI IMAD.IADD & a_empty phase prep inside LO PRMTs (wait B0 from prev STTM on PRMT R80!).
-    PRMT R80, R32, 0x5140, R71 {S2 Y W- R- B0}
+    PRMT R80, R32, 0x5140, R71 {S1 Y W- R- B0}
     IMAD.IADD R75, R69, 0x1, R75 {S1 Y}
-    PRMT R81, R32, 0x7362, R71 {S2 Y}
+    PRMT R81, R32, 0x7362, R71 {S1 Y}
     PRMT R82, R33, 0x5140, R72 {S1 Y}
     IMAD.IADD R76, R69, 0x1, R76 {S1 Y}
     PRMT R83, R33, 0x7362, R72 {S1 Y}
@@ -581,15 +585,15 @@ gpt2_124m_f8c12_mk(
     UIADD3 UR26, UPT, UPT, UR26, 0x1, URZ {S1 Y}            // ++my_a_lap
     PRMT R90, R37, 0x5140, R74 {S1 Y}
     IMAD.IADD R78, R69, 0x1, R78 {S1 Y}
-    PRMT R91, R37, 0x7362, R74 {S2 Y}
-    MOV R79, UR39 {S2 Y}                                    // hoist a_empty phase -> 0 stall before TRYWAIT!
-    PRMT R84, R34, 0x5140, R75 {S2 Y}
-    PRMT R85, R34, 0x7362, R75 {S2 Y}
-    PRMT R86, R35, 0x5140, R76 {S2 Y}
-    PRMT R87, R35, 0x7362, R76 {S2 Y}
-    PRMT R92, R38, 0x5140, R77 {S2 Y}
-    PRMT R93, R38, 0x7362, R77 {S2 Y}
-    PRMT R94, R39, 0x5140, R78 {S2 Y}
+    PRMT R91, R37, 0x7362, R74 {S1 Y}
+    MOV R79, UR39 {S1 Y}                                    // hoist a_empty phase -> 0 stall before TRYWAIT!
+    PRMT R84, R34, 0x5140, R75 {S1 Y}
+    PRMT R85, R34, 0x7362, R75 {S1 Y}
+    PRMT R86, R35, 0x5140, R76 {S1 Y}
+    PRMT R87, R35, 0x7362, R76 {S1 Y}
+    PRMT R92, R38, 0x5140, R77 {S1 Y}
+    PRMT R93, R38, 0x7362, R77 {S1 Y}
+    PRMT R94, R39, 0x5140, R78 {S1 Y}
     PRMT R95, R39, 0x7362, R78 {S7 Y}
     // Wait a_empty[my_set] right before STTM.x16 Block 0!
     f8_w07_wait_ae:
@@ -597,10 +601,10 @@ gpt2_124m_f8c12_mk(
     @!P1 BRA.U.ANY f8_w07_wait_ae
     STTM.x16 tmem[UR54], R80 {S1 W- R0 B-}
     // Unpack Block 1 (low=R40..47, nib=R60..63 -> R80..95; wait B4 for W4, wait B0 on PRMT R80!).
-    LOP3.LUT R71, R60, 0x87878787, RZ, 0xc0, !PT {S2 Y W- R- B4}
-    LOP3.LUT R72, R61, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    LOP3.LUT R73, R62, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    LOP3.LUT R74, R63, 0x87878787, RZ, 0xc0, !PT {S2 Y}
+    LOP3.LUT R71, R60, 0x87878787, RZ, 0xc0, !PT {S1 Y W- R- B4}
+    LOP3.LUT R72, R61, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R73, R62, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R74, R63, 0x87878787, RZ, 0xc0, !PT {S1 Y}
     SHF.R.W.U32 R60, R60, 0x4, R60 {S1 Y}
     IMAD.IADD R71, R70, 0x1, R71 {S1 Y}
     SHF.R.W.U32 R61, R61, 0x4, R61 {S1 Y}
@@ -610,35 +614,35 @@ gpt2_124m_f8c12_mk(
     LOP3.LUT R75, R60, 0x87878787, RZ, 0xc0, !PT {S1 Y}
     IMAD.IADD R74, R70, 0x1, R74 {S1 Y}
     SHF.R.W.U32 R63, R63, 0x4, R63 {S2 Y}
-    LOP3.LUT R76, R61, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    LOP3.LUT R77, R62, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    LOP3.LUT R78, R63, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    PRMT R80, R40, 0x5140, R71 {S2 Y W- R- B0}
+    LOP3.LUT R76, R61, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R77, R62, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R78, R63, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    PRMT R80, R40, 0x5140, R71 {S1 Y W- R- B0}
     IMAD.IADD R75, R69, 0x1, R75 {S1 Y}
-    PRMT R81, R40, 0x7362, R71 {S2 Y}
+    PRMT R81, R40, 0x7362, R71 {S1 Y}
     PRMT R82, R41, 0x5140, R72 {S1 Y}
     IMAD.IADD R76, R69, 0x1, R76 {S1 Y}
-    PRMT R83, R41, 0x7362, R72 {S2 Y}
+    PRMT R83, R41, 0x7362, R72 {S1 Y}
     PRMT R88, R44, 0x5140, R73 {S1 Y}
     IMAD.IADD R77, R69, 0x1, R77 {S1 Y}
-    PRMT R89, R44, 0x7362, R73 {S2 Y}
+    PRMT R89, R44, 0x7362, R73 {S1 Y}
     PRMT R90, R45, 0x5140, R74 {S1 Y}
     IMAD.IADD R78, R69, 0x1, R78 {S1 Y}
-    PRMT R91, R45, 0x7362, R74 {S2 Y}
-    PRMT R84, R42, 0x5140, R75 {S2 Y}
-    PRMT R85, R42, 0x7362, R75 {S2 Y}
-    PRMT R86, R43, 0x5140, R76 {S2 Y}
-    PRMT R87, R43, 0x7362, R76 {S2 Y}
-    PRMT R92, R46, 0x5140, R77 {S2 Y}
-    PRMT R93, R46, 0x7362, R77 {S2 Y}
-    PRMT R94, R47, 0x5140, R78 {S2 Y}
+    PRMT R91, R45, 0x7362, R74 {S1 Y}
+    PRMT R84, R42, 0x5140, R75 {S1 Y}
+    PRMT R85, R42, 0x7362, R75 {S1 Y}
+    PRMT R86, R43, 0x5140, R76 {S1 Y}
+    PRMT R87, R43, 0x7362, R76 {S1 Y}
+    PRMT R92, R46, 0x5140, R77 {S1 Y}
+    PRMT R93, R46, 0x7362, R77 {S1 Y}
+    PRMT R94, R47, 0x5140, R78 {S1 Y}
     PRMT R95, R47, 0x7362, R78 {S5 Y}
     STTM.x16 tmem[UR54+0x10], R80 {S1 W- R0 B-}
     // Unpack Block 2 (low=R48..55, nib=R64..67 -> R80..95; B4 already drained, wait B0 on PRMT R80!).
-    LOP3.LUT R71, R64, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    LOP3.LUT R72, R65, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    LOP3.LUT R73, R66, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    LOP3.LUT R74, R67, 0x87878787, RZ, 0xc0, !PT {S2 Y}
+    LOP3.LUT R71, R64, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R72, R65, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R73, R66, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R74, R67, 0x87878787, RZ, 0xc0, !PT {S1 Y}
     SHF.R.W.U32 R64, R64, 0x4, R64 {S1 Y}
     IMAD.IADD R71, R70, 0x1, R71 {S1 Y}
     SHF.R.W.U32 R65, R65, 0x4, R65 {S1 Y}
@@ -648,28 +652,28 @@ gpt2_124m_f8c12_mk(
     LOP3.LUT R75, R64, 0x87878787, RZ, 0xc0, !PT {S1 Y}
     IMAD.IADD R74, R70, 0x1, R74 {S1 Y}
     SHF.R.W.U32 R67, R67, 0x4, R67 {S2 Y}
-    LOP3.LUT R76, R65, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    LOP3.LUT R77, R66, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    LOP3.LUT R78, R67, 0x87878787, RZ, 0xc0, !PT {S2 Y}
-    PRMT R80, R48, 0x5140, R71 {S2 Y W- R- B0}
+    LOP3.LUT R76, R65, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R77, R66, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    LOP3.LUT R78, R67, 0x87878787, RZ, 0xc0, !PT {S1 Y}
+    PRMT R80, R48, 0x5140, R71 {S1 Y W- R- B0}
     IMAD.IADD R75, R69, 0x1, R75 {S1 Y}
-    PRMT R81, R48, 0x7362, R71 {S2 Y}
+    PRMT R81, R48, 0x7362, R71 {S1 Y}
     PRMT R82, R49, 0x5140, R72 {S1 Y}
     IMAD.IADD R76, R69, 0x1, R76 {S1 Y}
-    PRMT R83, R49, 0x7362, R72 {S2 Y}
+    PRMT R83, R49, 0x7362, R72 {S1 Y}
     PRMT R88, R52, 0x5140, R73 {S1 Y}
     IMAD.IADD R77, R69, 0x1, R77 {S1 Y}
-    PRMT R89, R52, 0x7362, R73 {S2 Y}
+    PRMT R89, R52, 0x7362, R73 {S1 Y}
     PRMT R90, R53, 0x5140, R74 {S1 Y}
     IMAD.IADD R78, R69, 0x1, R78 {S1 Y}
-    PRMT R91, R53, 0x7362, R74 {S2 Y}
-    PRMT R84, R50, 0x5140, R75 {S2 Y}
-    PRMT R85, R50, 0x7362, R75 {S2 Y}
-    PRMT R86, R51, 0x5140, R76 {S2 Y}
-    PRMT R87, R51, 0x7362, R76 {S2 Y}
-    PRMT R92, R54, 0x5140, R77 {S2 Y}
-    PRMT R93, R54, 0x7362, R77 {S2 Y}
-    PRMT R94, R55, 0x5140, R78 {S2 Y}
+    PRMT R91, R53, 0x7362, R74 {S1 Y}
+    PRMT R84, R50, 0x5140, R75 {S1 Y}
+    PRMT R85, R50, 0x7362, R75 {S1 Y}
+    PRMT R86, R51, 0x5140, R76 {S1 Y}
+    PRMT R87, R51, 0x7362, R76 {S1 Y}
+    PRMT R92, R54, 0x5140, R77 {S1 Y}
+    PRMT R93, R54, 0x7362, R77 {S1 Y}
+    PRMT R94, R55, 0x5140, R78 {S1 Y}
     PRMT R95, R55, 0x7362, R78 {S5 Y}
     STTM.x16 tmem[UR54+0x20], R80 {S1 W- R0 B-}
     BRA.U UP3, f8_w07_patch_escapes_cold
@@ -678,7 +682,7 @@ gpt2_124m_f8c12_mk(
     @P4 SYNCS.ARRIVE.TRANS64.A1T0 RZ, [UR34], RZ {S1 W- R0 B5}
     f8_w07_next_stage:
     UIADD3 UR27, UPT, UPT, UR27, 0x1, URZ               // ++ord (BOTH layers & LM!)
-    UIADD3 UR55, UPT, UPT, UR55, 0x1, URZ               // ++stage_idx
+    UIADD3 UR55, UPT, UPT, UR55, UR60, URZ              // stage_idx += (LM ? die_sms : 1)
     UIADD3 UR31, UPT, UPT, UR31, -0x1, URZ
     UISETP.NE.U32.AND UP0, UPT, UR31, URZ, UPT
     BRA.U UP0, f8_w07_stage_loop
@@ -928,6 +932,7 @@ gpt2_124m_f8c12_mk(
     USHF.L.U32 UR37, UR37, 0x1f, URZ
     MOV R34, UR37                                       // a_full[a_slot] phase
     UISETP.EQ.U32.AND UP4, UPT, UR39, URZ, UPT
+    UPLOP3.LUT UP4, UPT, UP4, UP3, UPT, 0xfc, 0x0
     BRA.U !UP4, f8_w12_d_ok
     f8_w12_wait_de:
     SYNCS.PHASECHK.TRANS64.TRYWAIT P0, [UR33+0x30], R32
@@ -944,7 +949,7 @@ gpt2_124m_f8c12_mk(
     ULOP3.LUT UR14, UR14, UR37, URZ, 0xfc, !UPT
     BRA.U !UP4, f8_w12_wait_act_cold
     f8_w12_act_ready:
-    UISETP.NE.U32.AND UP4, UPT, UR39, URZ, UPT
+    UISETP.NE.U32.AND UP4, UPT, UR39, URZ, !UP3
     UIADD3 UR49, UPT, UPT, UR48, 0x8, URZ
     UIADD3 UR50, UPT, UPT, UR48, 0x10, URZ
     UIADD3 UR51, UPT, UPT, UR48, 0x18, URZ
@@ -964,6 +969,7 @@ gpt2_124m_f8c12_mk(
     @!UP5 UIADD3 UR23, UPT, UPT, UR23, 0x1, URZ         // ++a_lap1
     UIADD3 UR21, UPT, UPT, UR21, 0x1, URZ               // ++ord (BOTH layers & LM!)
     UISETP.EQ.U32.AND UP4, UPT, UR39, UR61, UPT
+    UPLOP3.LUT UP4, UPT, UP4, UP3, UPT, 0xfc, 0x0
     UIADD3 UR33, UPT, UPT, UR33, 0x20, URZ              // &d_full[0]
     @UP4 UTCBAR [UR33], URZ
     @UP4 UIADD3 UR22, UPT, UPT, UR22, 0x1, URZ          // ++d_idx
@@ -977,12 +983,20 @@ gpt2_124m_f8c12_mk(
     f8_w12_wait_act_poll:
     SYNCS.PHASECHK.TRANS64.TRYWAIT P0, [UR53], R33
     @!P0 BRA.U.ANY f8_w12_wait_act_poll
+    @UP3 UMOV UR13, 0x1
     BRA.U f8_w12_act_ready
 
     // =================================================================================================================
     // ENGINE 3: [W14] Static my_rank 2-Die PP Task Feeder (td.w3 = stage_idx in 0..5026, ZERO tq_take, ZERO ATOMG!)
     // =================================================================================================================
     f8_eng_w14:
+    UMOV UR21, URZ                                      // my_lm_cnt
+    UMOV UR31, UR25
+    f8_w14_lm_cnt:
+    UISETP.LT.U32.AND UP0, UPT, UR31, UR5, UPT
+    @UP0 UIADD3 UR21, UPT, UPT, UR21, 0x1, URZ
+    @UP0 UIADD3 UR31, UPT, UPT, UR31, UR6, URZ
+    BRA.U UP0, f8_w14_lm_cnt
     UMOV UR20, URZ
     UMOV UR23, URZ
     UMOV UR32, URZ
@@ -1005,11 +1019,38 @@ gpt2_124m_f8c12_mk(
     UISETP.EQ.U32.AND UP0, UPT, UR32, 0x1, UPT
     BRA.U !UP0, f8_w14_chk_o
     UMOV UR32, 0x2
-    UISETP.LT.U32.AND UP0, UPT, UR25, 0xc, UPT
+    LDCU UR33, c[0x0][0x3f4]                            // pos
+    UIADD3 UR33, UPT, UPT, UR33, UR20, URZ              // cur_pos = pos + step
+    UMOV UR34, 0x1                                      // n_splits = 1 (cur_pos <= 192)
+    UISETP.GT.U32.AND UP0, UPT, UR33, 0xc0, UPT
+    @UP0 UMOV UR34, 0x2
+    UISETP.GT.U32.AND UP0, UPT, UR33, 0x180, UPT
+    @UP0 UMOV UR34, 0x3
+    UISETP.GT.U32.AND UP0, UPT, UR33, 0x240, UPT
+    @UP0 UMOV UR34, 0x4
+    UISETP.GT.U32.AND UP0, UPT, UR33, 0x300, UPT
+    @UP0 UMOV UR34, 0x5                                 // max 12*5=60 <= 70 SMs
+    UIMAD UR35, UR34, 0xc, URZ
+    UISETP.LT.U32.AND UP0, UPT, UR25, UR35, UPT
     BRA.U !UP0, f8_w14_chk_o
+    UMOV UR36, URZ                                      // sp = qkv_t0 / 12
+    UMOV UR37, UR25                                     // hd = qkv_t0 % 12
+    UISETP.GE.U32.AND UP0, UPT, UR37, 0xc, UPT
+    @UP0 UIADD3 UR37, UPT, UPT, UR37, -0xc, URZ
+    @UP0 UIADD3 UR36, UPT, UPT, UR36, 0x1, URZ
+    UISETP.GE.U32.AND UP0, UPT, UR37, 0xc, UPT
+    @UP0 UIADD3 UR37, UPT, UPT, UR37, -0xc, URZ
+    @UP0 UIADD3 UR36, UPT, UPT, UR36, 0x1, URZ
+    UISETP.GE.U32.AND UP0, UPT, UR37, 0xc, UPT
+    @UP0 UIADD3 UR37, UPT, UPT, UR37, -0xc, URZ
+    @UP0 UIADD3 UR36, UPT, UPT, UR36, 0x1, URZ
+    UISETP.GE.U32.AND UP0, UPT, UR37, 0xc, UPT
+    @UP0 UIADD3 UR37, UPT, UPT, UR37, -0xc, URZ
+    @UP0 UIADD3 UR36, UPT, UPT, UR36, 0x1, URZ
     UMOV UR47, 0x1
-    UMOV UR49, UR25
-    UMOV UR51, URZ
+    USHF.L.U32 UR49, UR36, 0x10, URZ
+    ULOP3.LUT UR49, UR49, UR37, URZ, 0xfc, !UPT         // (sp << 16) | hd
+    UMOV UR51, UR34                                     // n_splits
     UMOV UR55, URZ
     BRA.U f8_w14_do_push
     f8_w14_chk_o:
@@ -1064,16 +1105,15 @@ gpt2_124m_f8c12_mk(
     f8_w14_chk_lm:
     UISETP.EQ.U32.AND UP0, UPT, UR32, 0x5, UPT
     BRA.U !UP0, f8_w14_emit_se
-    UISETP.LT.U32.AND UP0, UPT, UR31, UR5, UPT
-    BRA.U !UP0, f8_w14_to_se
+    UMOV UR32, 0x6                                      // ONE batched KIND_LM task/SM/step!
+    UISETP.EQ.U32.AND UP0, UPT, UR21, URZ, UPT
+    BRA.U UP0, f8_w14_emit_se
     UMOV UR47, 0x5
-    UIADD3 UR49, UPT, UPT, UR31, 0x10000, URZ
+    USHF.L.U32 UR49, UR21, 0x10, URZ
+    ULOP3.LUT UR49, UR49, UR25, URZ, 0xfc, !UPT         // (n_tiles << 16) | my_rank
     UMOV UR51, URZ
-    UIMAD UR55, UR4, 0x240, UR31                         // lm_stage_base + t
-    UIADD3 UR31, UPT, UPT, UR31, UR6, URZ
+    UIMAD UR55, UR4, 0x240, UR25                        // lm_stage_base + my_rank
     BRA.U f8_w14_do_push
-    f8_w14_to_se:
-    UMOV UR32, 0x6
     f8_w14_emit_se:
     UIADD3 UR35, UPT, UPT, UR0, -0x1, URZ
     UISETP.EQ.U32.AND UP5, UPT, UR20, UR35, UPT
@@ -1432,7 +1472,8 @@ gpt2_124m_f8c12_mk(
     UISETP.EQ.U32.AND UP3, UPT, UR47, 0x4, UPT
     UPLOP3.LUT UP0, UPT, UP2, UP3, UPT, 0xfc, 0x0
     UISETP.EQ.U32.AND UP4, UPT, UR47, 0x3, UPT
-    UISETP.EQ.U32.AND UP5, UPT, UR47, 0x5, UPT
+    UISETP.EQ.U32.AND UP5, UPT, UR47, 0x5, UPT          // LM
+    @UP5 UMOV UR31, UR50                                // LM tiles remaining in batch
     UIMAD UR33, UR49, 0x10, URZ
     ULEA UR33, UR18, UR33, 0x2
     LDCU.64 UR38, c[0x0][0x3b0]                         // aux ptr
@@ -1546,6 +1587,10 @@ gpt2_124m_f8c12_mk(
     SEL  R37, R24, R37, P2
     @P4 R2UR UR26, R36
     @P4 R2UR UR27, R37
+    UIADD3 UR31, UPT, UPT, UR31, -0x1, URZ
+    UISETP.NE.U32.AND UP1, UPT, UR31, URZ, UPT
+    @UP1 UIMAD UR33, UR6, 0x10, UR33                    // next tile out_row_base += die_sms*16
+    BRA.U UP1, f8_w811_drain_tmem
     BRA.U f8_tq_dequeue
 
     f8_w811_fetch_ln_st_cold:
@@ -1738,12 +1783,17 @@ gpt2_124m_f8c12_mk(
 
     // ---- 4-Warp / 12-Warp Pipelined MHA (touches ONLY R22..R95; preserves RF_PIN R2..R11, R96..R123!) ----
     f8_mha_4w:
+    UMOV UR58, UR50                                     // sp (0..n_splits-1)
+    UMOV UR59, UR51                                     // n_splits (1..5)
     LDCU UR35, c[0x0][0x3f4]
     UIADD3 UR35, UPT, UPT, UR35, UR52, URZ
     UISETP.GE.U32.AND UP5, UPT, UR35, 0x80, UPT
     UISETP.LT.U32.AND UP6, UPT, UR17, 0x8, UPT
     BRA.U UP6, f8_mha_pa_bar
-    UISETP.LT.U32.AND UP0, UPT, UR18, 0x3, UPT
+    UISETP.EQ.U32.AND UP1, UPT, UR58, URZ, UPT          // sp == 0 polls Q/K/V; sp > 0 polls Q only
+    UISETP.LT.U32.AND UP0, UPT, UR18, 0x3, UP1
+    UISETP.EQ.U32.AND UP2, UPT, UR18, URZ, !UP1
+    UPLOP3.LUT UP0, UPT, UP0, UP2, UPT, 0xfc, 0x0
     BRA.U !UP0, f8_mha_pa_bar
     UIMAD UR37, UR48, 0x1400, UR54
     UIADD3 UR37, UPT, UPT, UR37, 0x16000, URZ
@@ -1818,9 +1868,10 @@ gpt2_124m_f8c12_mk(
     @UP6 UIADD3 UR39, UPT, UPT, UR17, 0x4, URZ
     UMOV UR34, 0x40
     UMOV UR36, 0x2000
-    @UP5 UMOV UR34, 0xc0
-    @UP5 UMOV UR36, 0x6000
-    USHF.L.U32 UR37, UR33, 0x6, URZ
+    @UP5 UIMAD UR34, UR59, 0xc0, URZ
+    @UP5 UIMAD UR36, UR59, 0x6000, URZ
+    UIMAD UR37, UR58, 0xc0, URZ
+    ULEA UR37, UR33, UR37, 0x6
     ULEA UR37, UR18, UR37, 0x2
     IADD3 R26, R22, UR37, RZ
     UIMAD UR37, UR48, 0xc, UR49
@@ -1847,6 +1898,7 @@ gpt2_124m_f8c12_mk(
     IADD3 R25, R26, 0x30, RZ
     ISETP.LT.U32.AND P6, PT, R25, UR35, PT
     UISETP.EQ.U32.AND UP4, UPT, UR18, 0x3, !UP6
+    UISETP.EQ.U32.AND UP4, UPT, UR58, URZ, UP4          // only sp == 0 merges K_cur/V_cur!
     VOTEU.ANY UP0, P0
     BRA.U !UP0, f8_mha_cur_tok_zero
     f8_mha_loop64:
@@ -2239,8 +2291,15 @@ gpt2_124m_f8c12_mk(
     FADD.FTZ R59, R59, R60
     SHFL.BFLY PT, R60, R59, 0x1, 0x1f
     FADD.FTZ R59, R59, R60
+    UISETP.EQ.U32.AND UP2, UPT, UR59, 0x1, UPT          // UP2 = (n_splits == 1)
+    BRA.U !UP2, f8_mha_no_rcp
     MUFU.RCP R59, R59
     FMUL.FTZ R56, R56, R59
+    BRA.U f8_mha_after_rcp
+    f8_mha_no_rcp:
+    MOV R28, R58                                        // save m_cta (unnormalized path)
+    MOV R29, R59                                        // save l_cta
+    f8_mha_after_rcp:
     SHFL.IDX PT, R58, R56, RZ, 0x1f
     MOV R59, R58
     FMUL2.FTZ R40, R40.F32x2.HI_LO, R58.F32x2.HI_LO
@@ -2251,7 +2310,7 @@ gpt2_124m_f8c12_mk(
     UMOV UR39, 0x0590
     f8_mha_merge_loop:
     UISETP.LT.U32.AND UP0, UPT, UR34, UR33, UPT
-    BRA.U !UP0, f8_mha_store_attn
+    BRA.U !UP0, f8_mha_splitk_check
     UIADD3 UR36, UPT, UPT, UR16, UR39, URZ
     @P0 LDS.128 R60, [R24+UR36]
     @P0 LDS.128 R64, [R24+UR36+0x80]
@@ -2265,6 +2324,83 @@ gpt2_124m_f8c12_mk(
     UIADD3 UR34, UPT, UPT, UR34, 0x1, URZ
     UIADD3 UR39, UPT, UPT, UR39, 0x110, URZ
     BRA.U f8_mha_merge_loop
+    f8_mha_splitk_check:
+    BRA.U UP2, f8_mha_store_attn                     // n_splits == 1 -> bit-exact path!
+    // attn_part[hd][sp-1] at act_own + UR54 + 0x2a000 + hd*0x440 + (sp-1)*0x110
+    UIADD3 UR46, UPT, UPT, UR54, 0x2a000, URZ
+    UIMAD UR46, UR49, 0x440, UR46
+    UISETP.NE.U32.AND UP0, UPT, UR58, URZ, UPT          // sp > 0 -> publish & exit
+    BRA.U !UP0, f8_mha_sp0_merge
+    UIADD3 UR47, UPT, UPT, UR58, -0x1, URZ
+    UIMAD UR46, UR47, 0x110, UR46
+    IADD3 R30, R24, UR46, RZ
+    IADD3 R30, P1, PT, R30, UR10, RZ
+    IADD3.X R31, PT, PT, RZ, UR11, RZ, P1, !PT
+    MOV R32, UR46
+    IADD3 R32, P1, PT, R32, UR10, RZ
+    IADD3.X R33, PT, PT, RZ, UR11, RZ, P1, !PT
+    FADD2.FTZ.RM R40, R40.F32x2.HI_LO, -0.0             // canonicalize +0.0f -> -0.0f
+    FADD2.FTZ.RM R42, R42.F32x2.HI_LO, -0.0
+    FADD2.FTZ.RM R44, R44.F32x2.HI_LO, -0.0
+    FADD2.FTZ.RM R46, R46.F32x2.HI_LO, -0.0
+    FADD2.FTZ.RM R28, R28.F32x2.HI_LO, -0.0
+    @P0 STG.E.128.STRONG.GPU desc[UR42][R30.64], R40
+    @P0 STG.E.128.STRONG.GPU desc[UR42][R30.64+0x80], R44
+    @P4 STG.E.64.STRONG.GPU desc[UR42][R32.64+0x100], R28
+    BRA.U f8_tq_dequeue
+    f8_mha_sp0_merge:
+    UIADD3 UR60, UPT, UPT, UR59, -0x1, URZ              // s = n_splits - 1 .. 1
+    f8_mha_sp0_loop:
+    UIADD3 UR47, UPT, UPT, UR60, -0x1, URZ
+    UIMAD UR47, UR47, 0x110, UR46
+    IADD3 R30, R24, UR47, RZ
+    IADD3 R30, P1, PT, R30, UR10, RZ
+    IADD3.X R31, PT, PT, RZ, UR11, RZ, P1, !PT
+    MOV R32, UR47
+    IADD3 R32, P1, PT, R32, UR10, RZ
+    IADD3.X R33, PT, PT, RZ, UR11, RZ, P1, !PT
+    f8_mha_sp0_poll:
+    @P0 LDG.E.128.STRONG.GPU R60, [R30.64]
+    @P0 LDG.E.128.STRONG.GPU R64, [R30.64+0x80]
+    @P0 LDG.E.64.STRONG.GPU R56, [R32.64+0x100]
+    @P0 VIMNMX3.U32 R34, R60, R61, R62, PT
+    @P0 VIMNMX3.U32 R35, R63, R64, R65, PT
+    @P0 VIMNMX3.U32 R36, R66, R67, R56, PT
+    @P0 VIMNMX3.U32 R34, R34, R35, R36, PT
+    @P0 VIMNMX3.U32 R34, R34, R57, R34, PT
+    ISETP.EQ.U32.AND P1, PT, R34, RZ, P0
+    @P1 BRA.U.ANY f8_mha_sp0_poll
+    // Self-zero slot for next same-parity step BEFORE writing attn_out!
+    @P0 STG.E.128.STRONG.GPU desc[UR42][R30.64], RZ
+    @P0 STG.E.128.STRONG.GPU desc[UR42][R30.64+0x80], RZ
+    @P4 STG.E.64.STRONG.GPU desc[UR42][R32.64+0x100], RZ
+    FMNMX.FTZ R70, R28, R56, !PT                        // m_new
+    FADD.FTZ R72, R28, -R70
+    FADD.FTZ R74, R56, -R70
+    MUFU.EX2 R72, R72                                   // w_cur
+    MUFU.EX2 R74, R74                                   // w_ext
+    FMUL.FTZ R29, R29, R72
+    FFMA.FTZ R29, R57, R74, R29                         // l_new
+    MOV R28, R70
+    MOV R73, R72
+    MOV R75, R74
+    @P0 FMUL2.FTZ R40, R40.F32x2.HI_LO, R72.F32x2.HI_LO
+    @P0 FMUL2.FTZ R42, R42.F32x2.HI_LO, R72.F32x2.HI_LO
+    @P0 FMUL2.FTZ R44, R44.F32x2.HI_LO, R72.F32x2.HI_LO
+    @P0 FMUL2.FTZ R46, R46.F32x2.HI_LO, R72.F32x2.HI_LO
+    @P0 FFMA2.FTZ R40, R60.F32x2.HI_LO, R74.F32x2.HI_LO, R40.F32x2.HI_LO
+    @P0 FFMA2.FTZ R42, R62.F32x2.HI_LO, R74.F32x2.HI_LO, R42.F32x2.HI_LO
+    @P0 FFMA2.FTZ R44, R64.F32x2.HI_LO, R74.F32x2.HI_LO, R44.F32x2.HI_LO
+    @P0 FFMA2.FTZ R46, R66.F32x2.HI_LO, R74.F32x2.HI_LO, R46.F32x2.HI_LO
+    UIADD3 UR60, UPT, UPT, UR60, -0x1, URZ
+    UISETP.NE.U32.AND UP0, UPT, UR60, URZ, UPT
+    BRA.U UP0, f8_mha_sp0_loop
+    MUFU.RCP R58, R29
+    MOV R59, R58
+    @P0 FMUL2.FTZ R40, R40.F32x2.HI_LO, R58.F32x2.HI_LO
+    @P0 FMUL2.FTZ R42, R42.F32x2.HI_LO, R58.F32x2.HI_LO
+    @P0 FMUL2.FTZ R44, R44.F32x2.HI_LO, R58.F32x2.HI_LO
+    @P0 FMUL2.FTZ R46, R46.F32x2.HI_LO, R58.F32x2.HI_LO
     f8_mha_store_attn:
     F2FP.BF16.F32.PACK_AB R40, R41, R40
     F2FP.BF16.F32.PACK_AB R41, R43, R42
