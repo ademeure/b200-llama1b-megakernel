@@ -2,9 +2,9 @@
 
 ## Human Summary
 
-This repo is the result of using [CUDA Explorer](https://github.com/ademeure/cudaexplorer) to optimize ultrafast megakernerls in pure SASS assembly (with as little CUDA as possible and no PTX). It uses a bunch of crazy tricks I came up with (including async L2 prefetch, sharding between the 2 dies in a way that minimises cross-die communication, etc.) but fully implemented by Neon 4 Gemini (with some of the components previously designed by Opus 5.5). They obliterate the world record for these workloads on a single B200 Blackwell GPU.
+Megakernels in Pure SASS that obliterate previous world records on 1xB200: Llama3.2 1B BF16 uncompressed @ >3000 tok/s at the full 7.5TB/s DRAM Speed of Light (maximum realistically achievable on B200 for *any* workload) and GPT2 124M BF16 @ 11,000 tok/s keeping nearly most of the model in the L2 cache(!)
 
-Llama3.2 1B BF16 uncompressed achieves >3000 tok/s at the full 7.5TB/s DRAM Speed of Light (maximum realistically achievable on B200 for *any* workload) and GPT2 124M BF16 gets to a somewhat ridiculous 11,000 tok/s keeping nearly most of the model in the L2 cache.
+They were created using [CUDA Explorer](https://github.com/ademeure/cudaexplorer) and its assembler to optimize ultrafast megakernerls in pure SASS (with as little CUDA as possible and no PTX). They use a bunch of crazy tricks I came up with (including async L2 prefetch, sharding to minimize cross-die communication, etc.) and fully implemented by Neon 4 Gemini under my supervision (reusing some components previously designed by Opus 5.5).
 
 The [kernel code](kernels/llama1b_b200_bf16.cu) is complex but has a lot of documentation and comments, so it is *somewhat* comprehensible by mere mortals - open it if you dare! :)
 
