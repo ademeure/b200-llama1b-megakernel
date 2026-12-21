@@ -1,14 +1,20 @@
-"""One-command Modal 1x NVIDIA B200 runner for chat.py and bench.py.
+"""One-command Modal 1x NVIDIA B200 / B300 runner for chat.py and bench.py.
 
 Caches HuggingFace weights, packed die buffers, and FP32/BF16 fixtures in a persistent Modal Volume
 so subsequent runs start in seconds.
 
 Examples:
-  # Real decoded prompt completion (100% lossless 12.02 bpw F8C12 megakernel)
-  modal run modal_app.py --mode chat --engine f8c12 --prompt "Explain why the Moon has phases."
+  # Verify GPU + native sm_100a (B200) or sm_103a (B300) cubins
+  modal run modal_app.py --gpu B200 --mode check
+  modal run modal_app.py --gpu B300 --mode check
 
-  # Fast 2-prompt smoke benchmark comparing cuda_graph vs bf16 vs f8c12
-  modal run modal_app.py --mode bench --prompts 2 --processes 1 --warmup 2 --samples 4
+  # One-command 3-prompt showcase + side-by-side HF BF16 race (~3,800 tok/s on B200)
+  modal run modal_app.py --gpu B200 --mode demo --engine f8c12
+  modal run modal_app.py --gpu B300 --mode demo --engine f8c12
+
+  # Single prompt completion with verification & HF comparison
+  modal run modal_app.py --mode chat --engine f8c12 --compare-hf --verify \
+    --prompt "Explain why the Moon has phases."
 
   # Full RESULTS.md validation matrix (8 prompts x 3 fresh processes, 5 warmups, 10 timed sequences)
   modal run modal_app.py --mode bench --split validation --prompts 8 --processes 3 --warmup 5 --samples 10
@@ -58,19 +64,15 @@ image = (
 vol = modal.Volume.from_name("b200-llama1b-mk-cache", create_if_missing=True)
 app = modal.App(APP_NAME, image=image)
 
+_COMMON_ENV = {
+    "HF_HOME": "/vol/hf_home",
+    "TORCH_EXTENSIONS_DIR": "/vol/torch_ext",
+    "TORCH_CUDA_ARCH_LIST": "10.0;10.3",
+    "PYTHONUNBUFFERED": "1",
+}
 
-@app.function(
-    gpu="B200",
-    timeout=3600,
-    volumes={"/vol": vol},
-    env={
-        "HF_HOME": "/vol/hf_home",
-        "TORCH_EXTENSIONS_DIR": "/vol/torch_ext",
-        "TORCH_CUDA_ARCH_LIST": "10.0",
-        "PYTHONUNBUFFERED": "1",
-    },
-)
-def run_remote(argv: list[str]) -> int:
+
+def _run_argv(argv: list[str]) -> int:
     proc = subprocess.Popen(
         [sys.executable, *argv],
         cwd="/app",
@@ -89,14 +91,28 @@ def run_remote(argv: list[str]) -> int:
     return rc
 
 
+@app.function(gpu="B200", timeout=3600, volumes={"/vol": vol}, env=_COMMON_ENV)
+def run_b200(argv: list[str]) -> int:
+    return _run_argv(argv)
+
+
+@app.function(gpu="B300", timeout=3600, volumes={"/vol": vol}, env=_COMMON_ENV)
+def run_b300(argv: list[str]) -> int:
+    return _run_argv(argv)
+
+
 @app.local_entrypoint()
 def main(
     mode: str = "chat",
+    gpu: str = "B200",
     engine: str = "f8c12",
     model: str = "unsloth/Llama-3.2-1B-Instruct",
     prompt: str = "Explain how clouds form when warm moist air rises and cools.",
     max_tokens: int = 128,
     chunk: int = 128,
+    stream: bool = False,
+    compare_hf: bool = False,
+    no_warmup: bool = False,
     verify: bool = False,
     arms: str = "auto",
     split: str = "validation",
@@ -107,11 +123,35 @@ def main(
     cache_dir: str = "",
     allow_unplaced: bool = False,
 ) -> None:
+    gpu_u = gpu.strip().upper()
+    if gpu_u not in ("B200", "B300"):
+        raise ValueError(f"Unknown --gpu {gpu!r}; expected 'B200' or 'B300'")
+    runner = run_b200 if gpu_u == "B200" else run_b300
+
     mlow = model.strip().lower().rstrip("/")
     is_gpt2 = mlow in ("gpt2", "openai-community/gpt2", "gpt2-xl", "openai-community/gpt2-xl")
     eff_cache = cache_dir or ("/vol/gpt2_packed" if is_gpt2 else "/vol/cache")
     tag = "gpt2-xl" if "gpt2-xl" in mlow else ("gpt2" if is_gpt2 else "latest")
-    if mode == "chat":
+
+    if mode == "check":
+        argv = ["chat.py", "--check"]
+        if allow_unplaced:
+            argv.append("--allow-unplaced")
+    elif mode == "demo":
+        argv = [
+            "chat.py",
+            "--demo",
+            "--engine", engine,
+            "--model", model,
+            "--cache-dir", eff_cache,
+            "--max-tokens", str(max_tokens),
+            "--chunk", "1" if stream else str(chunk),
+        ]
+        if no_warmup:
+            argv.append("--no-warmup")
+        if allow_unplaced:
+            argv.append("--allow-unplaced")
+    elif mode == "chat":
         argv = [
             "chat.py",
             "--engine", engine,
@@ -119,10 +159,14 @@ def main(
             "--cache-dir", eff_cache,
             "--prompt", prompt,
             "--max-tokens", str(max_tokens),
-            "--chunk", str(chunk),
+            "--chunk", "1" if stream else str(chunk),
         ]
         if verify:
             argv.append("--verify")
+        if compare_hf:
+            argv.append("--compare-hf")
+        if no_warmup:
+            argv.append("--no-warmup")
         if allow_unplaced:
             argv.append("--allow-unplaced")
     elif mode == "bench":
@@ -137,11 +181,11 @@ def main(
             "--samples", str(samples),
             "--cache-dir", eff_cache,
             "--fixture-dir", "/vol/fixtures",
-            "--out", f"/vol/results/{tag}",
+            "--out", f"/vol/results/{tag}_{gpu_u.lower()}",
         ]
         if allow_unplaced:
             argv.append("--allow-unplaced")
     else:
-        raise ValueError(f"Unknown --mode {mode!r}; expected 'chat' or 'bench'")
+        raise ValueError(f"Unknown --mode {mode!r}; expected 'chat', 'demo', 'check', or 'bench'")
 
-    run_remote.remote(argv)
+    runner.remote(argv)

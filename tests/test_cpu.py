@@ -109,12 +109,39 @@ def test_rope_and_kv_split() -> None:
 
 def test_cubin_checksums() -> None:
     sums = (ROOT / "kernels" / "SHA256SUMS").read_text().strip().splitlines()
-    assert len(sums) == 14
+    assert len(sums) == 21
     for line in sums:
         want, fname = line.split()
         got = hashlib.sha256((ROOT / "kernels" / fname).read_bytes()).hexdigest()
         assert got == want, f"Checksum mismatch for {fname}"
-    print("[PASS] Verified sm_100a cubins & pure-SASS sources SHA256SUMS")
+    print("[PASS] Verified sm_100a & sm_103a cubins and pure-SASS sources SHA256SUMS")
+
+
+def test_b200_b300_arch_resolution() -> None:
+    from runtime import _RACE_PROBE_PTX, resolve_cubin_path
+
+    cubins = (
+        "bf16.cubin",
+        "f8c12.cubin",
+        "gpt2_xl_bf16.cubin",
+        "gpt2_xl_f8c12.cubin",
+        "gpt2_124m_bf16.cubin",
+        "gpt2_124m_lm_f8.cubin",
+        "gpt2_124m_f8c12.cubin",
+    )
+    for name in cubins:
+        p100 = resolve_cubin_path(name, 10, 0)
+        p103 = resolve_cubin_path(name, 10, 3)
+        assert p100 == ROOT / "kernels" / name and p100.is_file()
+        assert p103 == ROOT / "kernels" / "sm_103a" / name and p103.is_file()
+    for bad in ((9, 0), (12, 0)):
+        try:
+            resolve_cubin_path("bf16.cubin", bad[0], bad[1])
+            raise AssertionError(f"Expected RuntimeError for sm_{bad[0]}{bad[1]}")
+        except RuntimeError:
+            pass
+    assert ".target sm_100" in _RACE_PROBE_PTX and "sm_{cc}" not in _RACE_PROBE_PTX
+    print("[PASS] B200 (sm_100a) / B300 (sm_103a) cubin resolution & PTX probe target verified")
 
 
 if __name__ == "__main__":
@@ -124,4 +151,5 @@ if __name__ == "__main__":
     test_metrics_exact_parity()
     test_rope_and_kv_split()
     test_cubin_checksums()
+    test_b200_b300_arch_resolution()
     print("ALL CPU TESTS PASSED!")

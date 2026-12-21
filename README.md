@@ -1,20 +1,58 @@
-# B200 Pure-SASS Decode Megakernels — Llama-3.2-1B & GPT-2 (124M / XL 1.5B)
+# B200 / B300 Pure-SASS Decode Megakernels — Llama-3.2-1B & GPT-2 (124M / XL 1.5B)
 
-Standalone runtime, **`RESULTS.md`-comparable benchmark & FP64 numerical fidelity suite**, and **minimalist interactive chat/completion CLI** for **7 hand-written single-block pure-SASS persistent decode megakernels** on a **Dual-Die Single-GPU (1× NVIDIA B200)** — **0 spills, 0 stack, and 0 skipped escapes** on every F8C12 kernel:
+Standalone runtime, **`RESULTS.md`-comparable benchmark & FP64 numerical fidelity suite**, and **minimalist interactive chat/completion CLI** for **7 hand-written single-block pure-SASS persistent decode megakernels** on a **Dual-Die Single-GPU (1× NVIDIA B200 `sm_100a` / 1× NVIDIA B300 `sm_103a`)** — **0 spills, 0 stack, and 0 skipped escapes** on every F8C12 kernel:
 
-| Model | Engine | Cubin | `sm_100a` SASS Insns (Active / ELF) | Bits/Weight | Architecture | Highlight (1× B200) |
+| Model | Engine | Cubin (`sm_100a` / `sm_103a`) | SASS Insns (Active / ELF) | Bits/Weight | Architecture | Highlight (1× B200 / 1× B300) |
 |---|---|---|---:|---:|---|---|
-| **Llama-3.2-1B** | `bf16` | `kernels/bf16.cubin` | **1,740** / 1,755 | 16.00 | N=2 Megatron-TP (`cl=2`, `pf=1408`) | **3,053.3 tok/s** `74/74` (`3,046.9` `76/72`, **7.54 TB/s** eq. / **7.422 TB/s** NCU) |
-| **Llama-3.2-1B** | `f8c12` | `kernels/f8c12.cubin` | **2,090** / 2,105 | 12.02 | N=2 TP + F8C12, adaptive `pf=1408/2048` (`cl=2`) | **3,802.9 tok/s** `chat.py` (`3,586.1` `76/72`, **7.036 TB/s** NCU) |
-| **GPT-2 XL (1.5B)** | `bf16` | `kernels/gpt2_xl_bf16.cubin` | **2,546** / 2,561 | 16.00 | N=2 Megatron-TP (`832/768`, `cl=4`, `pf=1024`) | **2,072.2 tok/s** `c32_s16` (**6.445 TB/s** eq. / **6.330 TB/s** prior NCU) |
-| **GPT-2 XL (1.5B)** | `f8c12` | `kernels/gpt2_xl_f8c12.cubin` | **3,054** / 3,069 | 12.02 | N=2 TP + F8C12 + adaptive `pf=1024/1` (`cl=4`) | **2,179.7 tok/s** `c32_s16` (**6.779 TB/s** eq. / **4.999 TB/s** NCU) |
-| **GPT-2 (124M)** | `bf16` | `kernels/gpt2_124m_bf16.cubin` | **2,831** / 2,846 | 16.00 | N=2 Megatron-TP (`TP_v2`, `cl=1`, `cap=32 ENL2`) | **10,716 tok/s** `c32_s48` (`93.32 µs`, **2.648 TB/s** eq. / **1.273 TB/s** NCU) |
-| **GPT-2 (124M)** | `lm_f8` | `kernels/gpt2_124m_lm_f8.cubin` | **3,262** / 3,277 | 14.76 | N=2 Megatron-TP, BF16 layers + F8C12 LM (`cl=1`) | **10,717 tok/s** `c32_s48` (`93.31 µs`, **2.648 TB/s** eq. / **1.269 TB/s** NCU) |
-| **GPT-2 (124M)** | `f8c12` | `kernels/gpt2_124m_f8c12.cubin` | **3,245** / 3,260 | 12.25 | N=2 Megatron-TP, Policy L `p_tier=21` + `cap=48 ELL2` (`cl=1`) | **11,047 tok/s** `c32_s48` (`90.52 µs`, **2.730 TB/s** eq. / **−58.8%** DRAM) |
+| **Llama-3.2-1B** | `bf16` | `kernels/{,sm_103a/}bf16.cubin` | **1,740** / 1,755 | 16.00 | N=2 Megatron-TP (`cl=2`, `pf=1408`) | **3,053.3 tok/s** B200 `74/74` (**7.54 TB/s** eq. / **7.422 TB/s** NCU) · **2,998.8** B300 `70/78` |
+| **Llama-3.2-1B** | `f8c12` | `kernels/{,sm_103a/}f8c12.cubin` | **2,090** / 2,105 | 12.02 | N=2 TP + F8C12, adaptive `pf=1408/2048` (`cl=2`) | **3,802.9 tok/s** B200 `chat.py` (**7.036 TB/s** NCU) · **3,718.2** B300 `70/78` |
+| **GPT-2 XL (1.5B)** | `bf16` | `kernels/{,sm_103a/}gpt2_xl_bf16.cubin` | **2,546** / 2,561 | 16.00 | N=2 Megatron-TP (`832/768`, `cl=4`, `pf=1024`) | **2,072.2 tok/s** B200 (**6.445 TB/s** eq. / **6.330** prior NCU) · **2,061.9** B300 `78/70` |
+| **GPT-2 XL (1.5B)** | `f8c12` | `kernels/{,sm_103a/}gpt2_xl_f8c12.cubin` | **3,054** / 3,069 | 12.02 | N=2 TP + F8C12 + adaptive `pf=1024/1` (`cl=4`) | **2,179.7 tok/s** B200 (**4.999 TB/s** NCU) · **2,252.1** B300 `78/70` (**7.00 TB/s** eq.) |
+| **GPT-2 (124M)** | `bf16` | `kernels/{,sm_103a/}gpt2_124m_bf16.cubin` | **2,831** / 2,846* | 16.00 | N=2 Megatron-TP (`TP_v2`, `cl=1`, `cap=32 ENL2`) | **10,716 tok/s** B200 `76/72` (**1.273 TB/s** NCU) · **10,574** B300 `78/70` |
+| **GPT-2 (124M)** | `lm_f8` | `kernels/{,sm_103a/}gpt2_124m_lm_f8.cubin` | **3,262** / 3,277* | 14.76 | N=2 Megatron-TP, BF16 layers + F8C12 LM (`cl=1`) | **10,717 tok/s** B200 `76/72` (**1.269 TB/s** NCU) · **10,593** B300 `78/70` |
+| **GPT-2 (124M)** | `f8c12` | `kernels/{,sm_103a/}gpt2_124m_f8c12.cubin` | **3,245** / 3,260* | 12.25 | N=2 Megatron-TP, Policy L `p_tier=21` + `cap=48 ELL2` (`cl=1`) | **11,047 tok/s** B200 `76/72` (**−58.8%** DRAM) · **10,737** B300 `78/70` |
 
-*(*Paired `8×3` `RESULTS.md` study numbers below are from the earlier baseline build; latest promoted `cl=4` / `cl=2` same-GPU `5w+10t` sweeps, `chat.py --verify`, and single-pass NCU profiles on **Dual-Die Single-GPU (1× NVIDIA B200)** are in the NCU and Multi-Context Scaling sections below.)*
+*(\*Active/ELF counts shown are from the pre-`sm_103a` scheduling adjustment; +3 instructions per `gpt2_124m_*` kernel were moved/added in `tp2_mha_12w` so all 14 `sm_100a` and `sm_103a` cubins compile cleanly under `mode=nvidia_mimicry` with zero `sched_floor` bypasses. Paired `8×3` `RESULTS.md` study numbers below are from the earlier baseline build; latest promoted `cl=4` / `cl=2` same-GPU `5w+10t` sweeps, `chat.py --verify`, and single-pass NCU profiles on **Dual-Die Single-GPU (1× NVIDIA B200 / 1× NVIDIA B300)** are in the sections below.)*
 
-No custom toolchain install is required to run: `runtime.py` and `gpt2_runtime.py` load the pre-compiled `sm_100a` `.cubin`s directly via `libcuda.so.1`, place die-0/die-1 weights and KV caches onto the B200's two hardware locality domains (`CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN`), and discover per-SM die ownership via PTX 9.5 `%locality_domain_id` (with automatic 32 MiB pointer-chase fallback on CUDA 13.4).
+No custom toolchain install is required to run: `runtime.py` and `gpt2_runtime.py` automatically detect compute capability (`sm_100a` B200 or `sm_103a` B300), load the matching pre-compiled `.cubin` directly via `libcuda.so.1`, place die-0/die-1 weights and KV caches onto the GPU's two hardware locality domains (`CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN`), and discover per-SM die ownership via PTX 9.5 `%locality_domain_id` (with automatic 32 MiB pointer-chase fallback on CUDA 13.4).
+
+---
+
+## 60-Second Quickstart (1× B200 or 1× B300)
+
+### Option A: Local Linux 1× B200 / 1× B300 (Driver R595+ / CUDA 13.4+ Locality API)
+
+```bash
+git clone https://github.com/ademeure/b200-llama1b-megakernel.git
+cd b200-llama1b-megakernel
+./setup.sh                                              # venv + cu128 PyTorch + deps + GPU/cubin preflight
+source .venv/bin/activate
+
+python chat.py --engine f8c12 --demo                    # 3-prompt showcase + live HF BF16 race
+python chat.py --engine f8c12                           # Interactive Llama-3.2-1B chat (~3,700–3,800 tok/s)
+python chat.py --engine f8c12 --stream                  # Live token-by-token streaming
+python chat.py --model gpt2 --engine f8c12 --demo       # GPT-2 124M (>10,500 tok/s!)
+python chat.py --model gpt2-xl --engine f8c12           # GPT-2 XL 1.5B (~2,175–2,250 tok/s)
+```
+
+### Option B: One-Command Modal 1× B200 / 1× B300
+
+Weights, packed die buffers, and HF fixtures cache automatically in Modal Volume `b200-llama1b-mk-cache`:
+
+```bash
+modal run modal_app.py --gpu B200 --mode check          # Verify GPU, locality domains, & 7 cubins
+modal run modal_app.py --gpu B300 --mode check          # Same for native sm_103a B300
+modal run modal_app.py --gpu B200 --mode demo           # 3-prompt showcase + live HF BF16 race
+modal run modal_app.py --gpu B300 --mode demo           # Native sm_103a B300 showcase
+modal run modal_app.py --gpu B300 --mode chat --engine f8c12 --compare-hf --verify \
+  --prompt "Explain why the Moon has phases."
+```
+
+### Interactive Chat Commands & Flags (`chat.py`)
+
+- **Flags:** `--check` (preflight GPU + all 7 native cubins), `--demo` (3-prompt showcase + live HF BF16 race), `--stream` (`--chunk 1` token-by-token streaming), `--compare-hf` (side-by-side latency/speedup vs native HF BF16), `--verify` (exact greedy prefix check vs HF BF16), `--no-warmup`.
+- **REPL commands:** `/stream`, `/burst`, `/tokens <N>`, `/compare <prompt>`, `/reset` (Llama chat), `/help`, `/quit`.
+- *(Note: `runtime.py` and `gpt2_runtime.py` refuse drivers below CUDA 13.4 by default rather than silently reporting degraded cross-die numbers. Pass `--allow-unplaced` only for functional testing on older drivers.)*
 
 ---
 
@@ -179,79 +217,54 @@ Measured directly on a **Dual-Die Single-GPU (1× NVIDIA B200)** with single-pas
 
 ---
 
-## Quickstart
+## Verified 1× NVIDIA B300 (`sm_103a`) Results
 
-### 1. Local NVIDIA B200 (Driver R595+ / CUDA 13.4+ Locality API)
+Measured on a **Dual-Die Single-GPU (1× NVIDIA B300 SXM6 AC, `sm_103a`, 148 SMs, `70/78` / `78/70` die split, `driver_api=13050`, `method=register`)** with real HuggingFace weights and the native pre-compiled `kernels/sm_103a/*.cubin` binaries (all 7 passed `mode=nvidia_mimicry`, `REG <= 126`, `STACK:0`, `LOCAL:0`, and **`max_d = 0.0`** parity vs `bf16`):
+
+- **`chat.py --engine f8c12 --demo --max-tokens 128`:** `34.7 ms` (**`3,661 tok/s`**, 127 steps) vs native HF BF16 `2,234.4 ms` (`57.3 tok/s`, 128 tok) → **`63.9×` faster** (same demo on 1× B200 `70/78`: `34.6 ms` / `3,675 tok/s` vs `1,333.8 ms` → **`38.3×` faster**).
+- **`chat.py --verify` (exact greedy prefix match vs HF BF16):** Llama-3.2-1B `bf16` **`64/64`** (`2,982.0 tok/s`) & `f8c12` **`64/64`** (`3,746.9 tok/s`); GPT-2 XL `bf16` **`33/33`** (`2,068.8 tok/s`) & `f8c12` **`33/33`** (**`2,238.1 tok/s`**, `6.961 TB/s` eq.); GPT-2 124M `bf16` / `lm_f8` / `f8c12` (`5/64` on BF16 tie prompt, identical output across all 3: `10,607.8` / `10,581.1` / **`10,785.0 tok/s`**).
+
+| Model / Window (1× B300 `sm_103a`) | `bf16` (µs/tok · tok/s) | `lm_f8` (µs/tok · tok/s) | `f8c12` (µs/tok · tok/s) | Parity |
+|---|---|---|---|---|
+| **Llama-3.2-1B `c32_s127`** (`70/78`) | `333.47` · `2,998.8` (`7.419 TB/s` eq.) | — | **`268.94` · `3,718.2`** (`9.199 TB/s` eq.) | `max_d = 0.0` |
+| **Llama-3.2-1B `c8192_s16`** (`70/78`) | `372.52` · `2,684.4` (`7.354 TB/s` eq.) | — | **`310.80` · `3,217.5`** (`8.815 TB/s` eq.) | `max_d = 0.0` |
+| **Llama-3.2-1B `c131072_s8`** (`70/78`) | `1,030.09` · `970.8` (`6.568 TB/s` eq.) | — | **`962.20` · `1,039.3`** (`7.032 TB/s` eq.) | `max_d = 0.0` |
+| **GPT-2 124M `c32_s48`** (`78/70`) | `94.57` · `10,574` | `94.40` · `10,593` | **`93.14` · `10,737`** | `max_d = 0.0` |
+| **GPT-2 124M `c896_s127`** (`78/70`) | `116.27` · `8,601` | `116.14` · `8,611` | **`115.41` · `8,665`** | `max_d = 0.0` |
+| **GPT-2 124M `fill_1024`** (`pos=0..1023`, 1 launch) | `108.20 ms` (`9,464 tok/s`) | **`107.58 ms` (`9,518 tok/s`)** | `108.58 ms` (`9,431 tok/s`) | `max_d = 0.0` |
+| **GPT-2 XL `c32_s16`** (`78/70`) | `485.00` · `2,061.9` | — | **`444.02` · `2,252.1`** | `max_d = 0.0` |
+| **GPT-2 XL `c896_s127`** (`78/70`) | `559.86` · `1,786.2` | — | **`533.41` · `1,874.7`** | `max_d = 0.0` |
+
+*(All `TB/s eq.` numbers measure BF16-equivalent throughput; see the NCU table below for Actual NCU DRAM TB/s on **Dual-Die Single-GPU (1× NVIDIA B200)**. On 1× B200 `sm_100a`, the freshly recompiled `gpt2_124m_*` cubins also verified via `chat.py --verify`: `bf16` `95.27 µs / 10,496.6 tok/s` (`78/70`), `lm_f8` `93.19 µs / 10,731.2 tok/s` (`76/72`), `f8c12` **`90.69 µs / 11,026.4 tok/s`** (`74/74`).)*
+
+---
+
+## Verified 1× NVIDIA B200 Extended Scaling Highlights (`max_d = 0.0`)
+
+Measured on a **Dual-Die Single-GPU (1× NVIDIA B200)** with real HuggingFace weights (`aa33c13` promoted builds):
+- **Llama-3.2-1B Powers-of-2 (`ctx = 1..131,072`, `70/78`, `max_ctx=131,136`, `eq=True, max_d=0.0` on all 18 points):**
+  - `f8c12` peaks at **`3,843.2 tok/s`** (`260.20 µs`, **`9.498 TB/s` eq.** at `ctx=4`) and sustains `3,757.7` (`ctx=32`), `3,350.7` (`ctx=1024`), `3,311.9` (`ctx=4096`), `3,129.6` (`ctx=8192`, `pf=2048`), `2,463.8` (`ctx=16384`), `2,032.2` (`ctx=32768`), `1,544.9` (`ctx=65536`), and **`1,064.9 tok/s`** (`939.07 µs`, `7.205 TB/s` eq. at `ctx=131,072`).
+  - `bf16` peaks at **`3,039.5 tok/s`** (`329.00 µs`, `7.513 TB/s` eq. at `ctx=16`) down to **`993.4 tok/s`** (`1,006.64 µs`, `6.721 TB/s` eq. at `ctx=131,072`). `f8c12` leads by `1.072×–1.268×` at every length.
+- **GPT-2 Full `1,024`-Token Context Fill from 1-Token Prompt (`pos=0`, `78/70`, `max_d=0.0`):**
+  - **GPT-2 124M** (1 persistent launch): `1,023` steps (`1,024` total tokens) in **`108.92 ms`** GPU (`lm_f8`, `9,392.2 tok/s`) / `109.24 ms` (`bf16`) / `109.80 ms` (`f8c12`); `1,024` steps (fills all 1,024 KV slots) in **`109.04 ms`** (`lm_f8`) / `109.34 ms` (`bf16`) / `109.91 ms` (`f8c12`).
+  - **GPT-2 XL 1.5B** (4× contiguous chunks `[256, 256, 256, 255/256]`): `1,023` steps in **`526.49 ms`** GPU (`f8c12`, `1,943.1 tok/s`) vs `554.45 ms` (`bf16`); `1,024` steps in **`527.03 ms`** (`f8c12`, **~28 ms / 5.3% faster**) vs `554.69 ms` (`bf16`).
+
+---
+
+## Paired Benchmark & Fidelity Suite (`bench.py` / `bench_gpt2.py`)
 
 ```bash
-pip install -r requirements.txt
-# Install CUDA 12.8+ PyTorch with sm_100 support if not already present:
-# pip install torch --index-url https://download.pytorch.org/whl/cu128
+# Zero-GPU CPU unit tests (Llama-3.2-1B + GPT-2 packers, FP64 metrics, arch resolution, checksums)
+pytest -q tests/
 
-# Zero-GPU CPU unit tests (Llama-3.2-1B + GPT-2 124M/XL packers, FP64 metrics, ABI/metadata checks)
-pytest -q tests/test_cpu.py tests/test_gpt2_cpu.py
-```
-
-#### Interactive Chat & Prompt Completion (`chat.py`)
-
-```bash
-# Llama-3.2-1B (~3,800 tok/s lossless F8C12), verified against HF BF16
-python chat.py --engine f8c12 \
-  --prompt "Explain how clouds form when warm moist air rises and cools." \
-  --max-tokens 128 --verify
-
-# GPT-2 XL 1.5B (lossless f8c12 or bf16; 64/64 exact greedy match vs HF BF16)
-python chat.py --model gpt2-xl --engine f8c12 --verify \
-  --prompt "The universe is made of" --max-tokens 64
-
-# GPT-2 124M (bf16, selective lm_f8, or 4-tier Zero-DRAM f8c12)
-python chat.py --model gpt2 --engine lm_f8 --verify \
-  --prompt "The universe is made of" --max-tokens 64
-
-# Interactive multi-turn chat (Llama-3.2-1B-Instruct; supports /reset and /quit)
-python chat.py --engine f8c12
-```
-
-#### Paired Benchmark & Fidelity Suite (`bench.py` / `bench_gpt2.py`)
-
-`bench.py` automatically dispatches GPT-2 models (`gpt2`, `gpt2-xl`) to `bench_gpt2.py` while keeping Llama-3.2-1B untouched:
-
-```bash
-# Llama-3.2-1B full RESULTS.md matrix (8 val prompts x 3 fresh processes)
+# Full RESULTS.md matrix (8 val prompts x 3 fresh processes; auto-dispatches gpt2 / gpt2-xl)
 python bench.py --arms cuda_graph,bf16,f8c12 --split validation --prompts 8 --processes 3 --warmup 5 --samples 10
-
-# Include both Hazy Research megakernels (clones & builds Hazy v1 B200 + Hazy v2 MegaKittens into cache/)
-python bench.py --arms cuda_graph,hazy_v1,hazy_v2,bf16,f8c12 --split validation --prompts 8 --processes 3
-
-# GPT-2 XL full RESULTS.md matrix (default arms: cuda_graph,bf16,f8c12)
 python bench.py --model gpt2-xl --split validation --prompts 8 --processes 3 --warmup 5 --samples 10
-
-# GPT-2 124M full RESULTS.md matrix (default arms: cuda_graph,bf16,lm_f8,f8c12)
 python bench.py --model gpt2 --split validation --prompts 8 --processes 3 --warmup 5 --samples 10
-```
 
-*(Note: By default `runtime.py` and `gpt2_runtime.py` refuse drivers below CUDA 13.4 rather than silently reporting degraded cross-die numbers. Pass `--allow-unplaced` only for functional testing on older B200 drivers.)*
-
-### 2. One-Command Modal 1× B200 (`modal_app.py`)
-
-Weights, packed die buffers, and HF FP32/BF16 fixtures are cached in Modal Volume `b200-llama1b-mk-cache` (`/vol/cache` for Llama-3.2-1B, `/vol/gpt2_packed` for GPT-2):
-
-```bash
-# Llama-3.2-1B chat + verification
-modal run modal_app.py --mode chat --engine f8c12 --verify \
-  --prompt "Explain how clouds form when warm moist air rises and cools."
-
-# GPT-2 XL 1.5B chat / full benchmark
-modal run modal_app.py --mode chat --model gpt2-xl --engine f8c12 --verify \
-  --prompt "The universe is made of" --max-tokens 64
-modal run modal_app.py --mode bench --model gpt2-xl \
-  --split validation --prompts 8 --processes 3 --warmup 5 --samples 10
-
-# GPT-2 124M chat / full benchmark
-modal run modal_app.py --mode chat --model gpt2 --engine lm_f8 --verify \
-  --prompt "The universe is made of" --max-tokens 64
-modal run modal_app.py --mode bench --model gpt2 \
-  --split validation --prompts 8 --processes 3 --warmup 5 --samples 10
+# Include Hazy v1 (B200) & Hazy v2 (MegaKittens) or run on Modal:
+python bench.py --arms cuda_graph,hazy_v1,hazy_v2,bf16,f8c12 --split validation --prompts 8 --processes 3
+modal run modal_app.py --gpu B200 --mode bench --model gpt2-xl --split validation --prompts 8 --processes 3
 ```
 
 ---
@@ -281,14 +294,16 @@ modal run modal_app.py --mode bench --model gpt2 \
 
 ```
 ├── kernels/
-│   ├── bf16.cubin / llama1b_b200_bf16.cu       # Llama-3.2-1B 1,740-insn uncompressed pure-SASS (cl=2)
-│   ├── f8c12.cubin / llama1b_b200_f8c12.cu     # Llama-3.2-1B 2,090-insn lossless F8C12 pure-SASS (cl=2, pf=1408/2048)
-│   ├── gpt2_xl_bf16.{cubin,cu}                 # GPT-2 XL 2,546-insn uncompressed pure-SASS (cl=4)
-│   ├── gpt2_xl_f8c12.{cubin,cu}                # GPT-2 XL 3,054-insn lossless F8C12 pure-SASS (cl=4, pf=1024/1)
-│   ├── gpt2_124m_bf16.{cubin,cu}               # GPT-2 124M 2,831-insn TP_v2 BF16 (N=2 TP, cl=1, cap=32 ENL2)
-│   ├── gpt2_124m_lm_f8.{cubin,cu}              # GPT-2 124M 3,262-insn TP_v2 BF16 layers + F8C12 LM (cl=1)
-│   ├── gpt2_124m_f8c12.{cubin,cu}              # GPT-2 124M 3,245-insn TP_v2 F8C12 Policy L p_tier=21 (cl=1)
-│   └── SHA256SUMS
+│   ├── bf16.cubin / llama1b_b200_bf16.cu       # Llama-3.2-1B 1,740-insn uncompressed pure-SASS (sm_100a, cl=2)
+│   ├── f8c12.cubin / llama1b_b200_f8c12.cu     # Llama-3.2-1B 2,090-insn lossless F8C12 pure-SASS (sm_100a, cl=2)
+│   ├── gpt2_xl_bf16.{cubin,cu}                 # GPT-2 XL 2,546-insn uncompressed pure-SASS (sm_100a, cl=4)
+│   ├── gpt2_xl_f8c12.{cubin,cu}                # GPT-2 XL 3,054-insn lossless F8C12 pure-SASS (sm_100a, cl=4)
+│   ├── gpt2_124m_bf16.{cubin,cu}               # GPT-2 124M TP_v2 BF16 (sm_100a, N=2 TP, cl=1, cap=32 ENL2)
+│   ├── gpt2_124m_lm_f8.{cubin,cu}              # GPT-2 124M TP_v2 BF16 layers + F8C12 LM (sm_100a, cl=1)
+│   ├── gpt2_124m_f8c12.{cubin,cu}              # GPT-2 124M TP_v2 F8C12 Policy L p_tier=21 (sm_100a, cl=1)
+│   ├── sm_103a/*.cubin                         # 7 native B300 (sm_103a) cubins, auto-selected by compute capability
+│   └── SHA256SUMS                              # 21 entries (7 .cu + 7 sm_100a .cubin + 7 sm_103a .cubin)
+├── setup.sh / requirements.txt                 # One-command 1x B200 / 1x B300 setup & preflight
 ├── baseline_msaroufim/                         # Verbatim msaroufim Graphs+PDL baseline (2ff7b2f7)
 ├── runtime.py                                  # Self-contained CUDA 13.4+ Driver API Llama-3.2-1B runtime
 ├── gpt2_runtime.py                             # Self-contained CUDA 13.4+ Driver API GPT-2 124M/XL runtime
@@ -297,8 +312,8 @@ modal run modal_app.py --mode bench --model gpt2 \
 ├── cuda_graph_baseline.py / gpt2_cuda_graph.py # CUDA Graph baselines (msaroufim PDL for Llama-1B, SDPA for GPT-2)
 ├── hazy_baselines.py                           # Optional adapters for Hazy v1 (7309cec8) & Hazy v2 (mk-v2-llama)
 ├── bench.py / bench_gpt2.py                    # RESULTS.md-comparable paired benchmark & fidelity suites
-├── chat.py                                     # Minimalist interactive chat & prompt completion CLI (all 7 kernels)
-├── modal_app.py                                # One-command Modal 1x B200 runner (Llama-3.2-1B, GPT-2, GPT-2 XL)
+├── chat.py                                     # Interactive chat / demo / preflight CLI (all 7 kernels, B200 & B300)
+├── modal_app.py                                # One-command Modal 1x B200 / B300 runner (--mode check|demo|chat|bench)
 └── tests/
     ├── test_cpu.py                             # Zero-GPU Llama-3.2-1B CPU unit tests
     └── test_gpt2_cpu.py                        # Zero-GPU GPT-2 124M/XL CPU unit tests

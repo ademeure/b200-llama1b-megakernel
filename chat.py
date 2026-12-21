@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
-"""Minimalist real-token interactive LLM chat & prompt completion CLI on 1x NVIDIA B200.
+"""Minimalist real-token interactive LLM chat & prompt completion CLI on 1x B200 / 1x B300.
 
 Examples:
-  # Single prompt completion (100% lossless 12.02 bpw F8C12 megakernel, full-speed decode)
-  python chat.py --engine f8c12 --prompt "Explain how clouds form when warm moist air rises."
+  # Fast hardware & cubin preflight check (auto-selects sm_100a B200 or sm_103a B300)
+  python chat.py --check
 
-  # Interactive multi-turn chat (Llama-3.2-Instruct chat template)
-  python chat.py --engine bf16
+  # One-command 3-prompt showcase + side-by-side race against native HF BF16
+  python chat.py --engine f8c12 --demo
 
-  # Token-by-token streaming (num_steps=1 per launch) + verify greedy tokens vs HF BF16
-  python chat.py --engine f8c12 --prompt "The moon orbits Earth because" --chunk 1 --verify
+  # Interactive multi-turn chat (Llama-3.2-1B-Instruct, ~3,800 tok/s lossless F8C12)
+  python chat.py --engine f8c12
+
+  # Live token-by-token streaming (chunk=1) + exact greedy verification vs HF BF16
+  python chat.py --engine f8c12 --prompt "The moon orbits Earth because" --stream --verify
+
+  # GPT-2 124M (>10,000 tok/s) or GPT-2 XL 1.5B (~2,175 tok/s)
+  python chat.py --model gpt2 --engine f8c12 --demo
+  python chat.py --model gpt2-xl --engine f8c12
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import sys
 import time
 from pathlib import Path
@@ -23,19 +31,128 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from packer import DEFAULT_MODEL, extract_hf_cache_kv, load_or_pack_weights, resolve_model_dir, split_prefix_kv_for_dies
-from runtime import MegakernelEngine
+from runtime import MegakernelEngine, _get_driver, detect_b200_topology, resolve_cubin_path
 
 MODEL_BF16_BYTES = 2.4715e9  # Full 16L Llama-3.2-1B BF16 weights + tied LM head
+
+ALL_CUBIN_NAMES = (
+    "bf16.cubin",
+    "f8c12.cubin",
+    "gpt2_xl_bf16.cubin",
+    "gpt2_xl_f8c12.cubin",
+    "gpt2_124m_bf16.cubin",
+    "gpt2_124m_lm_f8.cubin",
+    "gpt2_124m_f8c12.cubin",
+)
+
+LLAMA_DEMO_PROMPTS = (
+    "Explain how clouds form when warm moist air rises and cools.",
+    "Write a crisp 4-line haiku-style poem about a GPU running at 7 terabytes per second.",
+    "Give 3 practical tips for debugging a race condition in CUDA.",
+)
+
+GPT2_DEMO_PROMPTS = (
+    "The universe is made of",
+    "In 1969, humanity achieved one of its greatest milestones when",
+    "The fastest way to decode a transformer on a single GPU is",
+)
+
+
+def _ansi(code: str, text: str) -> str:
+    if sys.stdout.isatty():
+        return f"\033[{code}m{text}\033[0m"
+    return text
+
+
+def run_preflight_check(allow_unplaced: bool = False) -> int:
+    """Verify GPU arch (B200 sm_100a / B300 sm_103a), dual-die locality API, and all 7 native cubins."""
+    if not torch.cuda.is_available():
+        print("[FAIL] No CUDA GPU detected. Run this on a 1x NVIDIA B200 or 1x NVIDIA B300 machine.", file=sys.stderr)
+        return 1
+    try:
+        _, placed, topo = detect_b200_topology(allow_unplaced=allow_unplaced)
+    except Exception as exc:
+        print(f"[FAIL] Topology check failed: {exc}", file=sys.stderr)
+        return 1
+
+    cc_maj, cc_min = int(topo["cc_major"]), int(topo["cc_minor"])
+    arch = str(topo["arch"])
+    gpu_name = str(topo.get("gpu_name", "unknown"))
+    api = int(topo.get("driver_api", 0))
+    print(f"[check] GPU       : {gpu_name} ({arch}, {topo['num_sms']} SMs)")
+    print(
+        f"[check] Topology  : placed={placed} method={topo['method']} "
+        f"die_sms={topo['side0_sms']}/{topo['side1_sms']} cluster={topo['cluster_size']} driver_api={api}"
+    )
+
+    cu = _get_driver()
+    missing = 0
+    for name in ALL_CUBIN_NAMES:
+        cpath = resolve_cubin_path(name, cc_maj, cc_min)
+        if not cpath.is_file():
+            print(f"[FAIL] Missing cubin: {cpath}", file=sys.stderr)
+            missing += 1
+            continue
+        mod = ctypes.c_void_p()
+        data = cpath.read_bytes()
+        try:
+            cu.check(cu.cuModuleLoadData(ctypes.byref(mod), data), f"cuModuleLoadData({cpath.name})")
+            cu.cuModuleUnload(mod)
+            print(f"[check] Cubin OK  : {cpath.relative_to(Path(__file__).resolve().parent)} ({len(data):,} B)")
+        except Exception as exc:
+            print(f"[FAIL] Cubin load failed for {cpath}: {exc}", file=sys.stderr)
+            missing += 1
+
+    if missing:
+        print(f"[FAIL] {missing} cubin(s) failed to load for {arch}.", file=sys.stderr)
+        return 1
+    print(f"\n{_ansi('1;32', 'ALL READY')} — {gpu_name} ({arch}) verified with all 7 pure-SASS cubins!")
+    return 0
 
 
 @torch.inference_mode()
 def prefill_hf_bf16(hf_model, input_ids: list[int]) -> tuple[int, torch.Tensor, torch.Tensor]:
-    """Run one HF BF16 prefill pass -> `(first_output_token, k[16, L, 8, 64], v[16, L, 8, 64])`."""
+    """Run one HF BF16 prefill pass -> `(first_output_token, k[L, seq, n_kv, 64], v[L, seq, n_kv, 64])`."""
     ids = torch.tensor([input_ids], dtype=torch.long, device="cuda")
     out = hf_model(input_ids=ids, use_cache=True, return_dict=True)
     first_tok = int(out.logits[0, -1].float().argmax().item())
     k, v = extract_hf_cache_kv(out.past_key_values)
     return first_tok, k, v
+
+
+@torch.inference_mode()
+def time_hf_bf16(hf_model, input_ids: list[int], max_new_tokens: int) -> dict:
+    """Measure native HuggingFace BF16 greedy generation on the already-loaded model."""
+    ids = torch.tensor([input_ids], dtype=torch.long, device="cuda")
+    attn = torch.ones_like(ids)
+    ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    torch.cuda.synchronize()
+    ev0.record()
+    out = hf_model.generate(
+        ids, attention_mask=attn, max_new_tokens=max_new_tokens, do_sample=False,
+        temperature=None, top_p=None, pad_token_id=hf_model.config.eos_token_id,
+    )
+    ev1.record()
+    torch.cuda.synchronize()
+    ms = float(ev0.elapsed_time(ev1))
+    n_gen = int(out.shape[1] - ids.shape[1])
+    tok_s = (n_gen * 1000.0 / ms) if ms > 0 else 0.0
+    return {"ms": ms, "tokens": n_gen, "tok_s": tok_s}
+
+
+def _print_hf_compare(mk_res: dict, hf_res: dict) -> None:
+    mk_ms = float(mk_res["decode_ms"])
+    mk_tok_s = float(mk_res["tok_s"])
+    mk_n = int(mk_res["decode_steps"])
+    hf_ms = float(hf_res["ms"])
+    hf_tok_s = float(hf_res["tok_s"])
+    spd = (mk_tok_s / hf_tok_s) if hf_tok_s > 0 else 0.0
+    print(
+        f"{_ansi('1;33', '[compare]')} Megakernel decode: {mk_ms:.1f} ms ({mk_tok_s:,.0f} tok/s, {mk_n} steps)  vs  "
+        f"HF BF16: {hf_ms:,.1f} ms ({hf_tok_s:,.1f} tok/s, {hf_res['tokens']} tok)  ->  "
+        f"{_ansi('1;32', f'{spd:.1f}x faster')}",
+        file=sys.stderr,
+    )
 
 
 def generate_tokens(
@@ -48,7 +165,7 @@ def generate_tokens(
     stop_on_eos: bool = True,
     stream_print: bool = True,
 ) -> dict:
-    """Prefill with HF BF16, then decode with the B200 persistent SASS megakernel."""
+    """Prefill with HF BF16, then decode with the B200/B300 persistent SASS megakernel."""
     eos_ids = set()
     if stop_on_eos:
         if tokenizer.eos_token_id is not None:
@@ -73,7 +190,7 @@ def generate_tokens(
 
     cur_tok = first_tok
     cur_pos = len(input_ids)
-    remaining = max(0, max_new_tokens - 1)
+    remaining = max(0, min(max_new_tokens - 1, mk.max_ctx - cur_pos))
     decode_ms_total = 0.0
     decode_steps = 0
 
@@ -169,7 +286,7 @@ def generate_tokens_gpt2(
     stop_on_eos: bool = True,
     stream_print: bool = True,
 ) -> dict:
-    """Prefill GPT-2 with HF BF16, then decode with the B200 persistent SASS megakernel."""
+    """Prefill GPT-2 with HF BF16, then decode with the B200/B300 persistent SASS megakernel."""
     eos_ids = set()
     if stop_on_eos and tokenizer.eos_token_id is not None:
         eos_ids.add(int(tokenizer.eos_token_id))
@@ -189,7 +306,7 @@ def generate_tokens_gpt2(
 
     cur_tok = first_tok
     cur_pos = len(input_ids)
-    remaining = max(0, max_new_tokens - 1)
+    remaining = max(0, min(max_new_tokens - 1, mk.max_ctx - cur_pos))
     decode_us_total = 0.0
     decode_steps = 0
 
@@ -241,8 +358,38 @@ def generate_tokens_gpt2(
     }
 
 
+def _print_banner(model_label: str, engine: str, arch: str, topo: dict, bpw: float | None, chunk: int) -> None:
+    gpu_name = topo.get("gpu_name", "Blackwell")
+    bpw_str = f" | {bpw:.2f} bpw" if bpw is not None else ""
+    mode_str = "stream (chunk=1)" if chunk == 1 else f"burst (chunk={chunk})"
+    line = (
+        f"  {model_label} [{engine}{bpw_str}] on {gpu_name} ({arch}, "
+        f"{topo.get('side0_sms')}/{topo.get('side1_sms')} SMs, {mode_str})"
+    )
+    print(f"\n{_ansi('1;36', line)}", file=sys.stderr)
+    print(
+        "  Commands: /stream | /burst | /tokens <N> | /compare <prompt> | /reset | /help | /quit",
+        file=sys.stderr,
+    )
+
+
+def _warmup_llama(mk: MegakernelEngine, hf_model, tokenizer) -> None:
+    ids = tokenizer.encode("Hello world", add_special_tokens=True)
+    generate_tokens(mk, hf_model, tokenizer, ids, max_new_tokens=4, chunk=4, stop_on_eos=False, stream_print=False)
+
+
+def _warmup_gpt2(mk, weights: dict, hf_model, tokenizer, bf16_raw_bytes: float) -> None:
+    ids = tokenizer.encode("Hello world")
+    generate_tokens_gpt2(
+        mk, weights, hf_model, tokenizer, ids, bf16_raw_bytes,
+        max_new_tokens=4, chunk=4, stop_on_eos=False, stream_print=False,
+    )
+
+
 def main() -> None:
-    p = argparse.ArgumentParser(description="Minimalist B200 SASS Megakernel Llama-3.2-1B / GPT-2 chat & completion")
+    p = argparse.ArgumentParser(description="Minimalist B200/B300 SASS Megakernel Llama-3.2-1B / GPT-2 chat & demo")
+    p.add_argument("--check", action="store_true", help="Verify B200/B300 GPU, locality API, and all 7 native cubins")
+    p.add_argument("--demo", action="store_true", help="Run a curated 3-prompt showcase with live HF BF16 race")
     p.add_argument("--engine", choices=["bf16", "f8c12", "lm_f8"], default="f8c12",
                    help="bf16 (16.0 bpw), f8c12 (12.02 bpw lossless), or lm_f8 (124M selective LM F8C12)")
     p.add_argument("--model", default=DEFAULT_MODEL, help="HF model ID or local checkpoint dir (Llama-3.2-1B, gpt2, gpt2-xl)")
@@ -254,11 +401,20 @@ def main() -> None:
     p.add_argument("--max-tokens", type=int, default=128, help="Max new tokens to generate")
     p.add_argument("--chunk", type=int, default=128,
                    help="Decode steps per kernel launch (1=token streaming, 128=max throughput)")
+    p.add_argument("--stream", action="store_true", help="Shorthand for --chunk 1 (live token-by-token streaming)")
     p.add_argument("--no-eos", action="store_true", help="Do not stop on EOS/EOT tokens")
+    p.add_argument("--no-warmup", action="store_true", help="Skip silent warmup before interactive/demo mode")
     p.add_argument("--verify", action="store_true", help="Compare generated tokens against greedy HF BF16")
+    p.add_argument("--compare-hf", action="store_true", help="Benchmark the prompt side-by-side against native HF BF16")
     p.add_argument("--allow-unplaced", action="store_true",
-                   help="Allow functional fallback on B200 drivers without CUDA 13.4 locality API")
+                   help="Allow functional fallback on drivers without CUDA 13.4 locality API")
     args = p.parse_args()
+
+    if args.check:
+        raise SystemExit(run_preflight_check(allow_unplaced=args.allow_unplaced))
+
+    chunk = 1 if args.stream else max(1, min(int(args.chunk), 256))
+    max_tokens = max(1, int(args.max_tokens))
 
     from bench_gpt2 import resolve_gpt2_spec_name
     gpt2_spec_name = resolve_gpt2_spec_name(args.model)
@@ -279,37 +435,64 @@ def main() -> None:
         print(f"[load] model={model_dir} spec={gpt2_spec_name} engine={args.engine}", file=sys.stderr)
         tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
         hf_model = AutoModelForCausalLM.from_pretrained(
-            str(model_dir), torch_dtype=torch.bfloat16, attn_implementation="eager"
+            str(model_dir), dtype=torch.bfloat16, attn_implementation="eager"
         ).to("cuda").eval()
         weights = load_hf_gpt2_weights(model_dir, spec)
-        cache_dir = Path(args.cache_dir)
-        packed = load_or_pack_gpt2(model_dir, gpt2_spec_name, args.engine, cache_dir=cache_dir)
+        packed = load_or_pack_gpt2(model_dir, gpt2_spec_name, args.engine, cache_dir=Path(args.cache_dir))
         bf16_raw_bytes = float(2 * int(packed["meta"]["total_weight_elems"]))
         runner_cls = GPT2124MRunner if gpt2_spec_name == "gpt2" else GPT2XLRunner
         mk = runner_cls(packed, engine=args.engine, max_ctx=max_ctx, allow_unplaced=args.allow_unplaced)
         print(
-            f"[ready] {gpt2_spec_name}/{args.engine} cubin={mk.cubin_sha256[:12]} placed={mk.placed} "
-            f"cluster={getattr(mk, 'cluster_size', 1)} bpw={packed['meta']['bits_per_weight']} topo={mk.topo}",
+            f"[ready] {gpt2_spec_name}/{args.engine} arch={mk.arch} cubin={mk.cubin_sha256[:12]} "
+            f"placed={mk.placed} cluster={getattr(mk, 'cluster_size', 1)} bpw={packed['meta']['bits_per_weight']} "
+            f"die_sms={mk.topo['side0_sms']}/{mk.topo['side1_sms']}",
             file=sys.stderr,
         )
         try:
+            if not args.no_warmup and (args.demo or args.prompt is None):
+                _warmup_gpt2(mk, weights, hf_model, tokenizer, bf16_raw_bytes)
+
+            if args.demo:
+                _print_banner(gpt2_spec_name, args.engine, mk.arch, mk.topo, packed["meta"]["bits_per_weight"], chunk)
+                for idx, dprompt in enumerate(GPT2_DEMO_PROMPTS):
+                    print(f"\n{_ansi('1;34', f'[{idx + 1}/3] Prompt>')} {dprompt}", flush=True)
+                    print(f"{_ansi('1;32', 'Completion>')} {dprompt}", end="", flush=True)
+                    ids = tokenizer.encode(dprompt)
+                    res = generate_tokens_gpt2(
+                        mk, weights, hf_model, tokenizer, ids, bf16_raw_bytes,
+                        max_new_tokens=max_tokens, chunk=chunk, stop_on_eos=not args.no_eos,
+                    )
+                    print(
+                        f"  [{res['decode_steps']} steps | {res['us_per_tok']:.2f} us/tok | "
+                        f"{res['tok_s']:,.1f} tok/s | {res['eff_tbs']:.3f} TB/s eq. raw | "
+                        f"prefill {res['prefill_ms']:.1f} ms]",
+                        file=sys.stderr,
+                    )
+                    if idx == 0:
+                        hf_res = time_hf_bf16(hf_model, ids, max_new_tokens=max_tokens)
+                        _print_hf_compare(res, hf_res)
+                return
+
             if args.prompt is not None:
                 ids = tokenizer.encode(args.prompt)
                 res = generate_tokens_gpt2(
                     mk, weights, hf_model, tokenizer, ids, bf16_raw_bytes,
-                    max_new_tokens=args.max_tokens, chunk=args.chunk, stop_on_eos=not args.no_eos,
+                    max_new_tokens=max_tokens, chunk=chunk, stop_on_eos=not args.no_eos,
                 )
                 print(
                     f"\n[stats] {res['decode_steps']} steps | {res['us_per_tok']:.2f} us/tok | "
-                    f"{res['tok_s']:.1f} tok/s | {res['eff_tbs']:.3f} TB/s eq. raw "
+                    f"{res['tok_s']:,.1f} tok/s | {res['eff_tbs']:.3f} TB/s eq. raw "
                     f"(prefill {res['prefill_ms']:.1f} ms)",
                     file=sys.stderr,
                 )
+                if args.compare_hf:
+                    _print_hf_compare(res, time_hf_bf16(hf_model, ids, max_new_tokens=max_tokens))
                 if args.verify:
                     m, n = verify_vs_hf(hf_model, ids, res["tokens"])
                     print(f"[verify] exact greedy prefix match vs HF BF16: {m}/{n} tokens", file=sys.stderr)
                 return
-            print(f"Interactive {gpt2_spec_name} B200 Megakernel completion (type /quit to exit).", file=sys.stderr)
+
+            _print_banner(gpt2_spec_name, args.engine, mk.arch, mk.topo, packed["meta"]["bits_per_weight"], chunk)
             while True:
                 try:
                     user_msg = input("\nPrompt> ").strip()
@@ -320,17 +503,42 @@ def main() -> None:
                     continue
                 if user_msg in ("/quit", "/exit"):
                     break
+                if user_msg == "/stream":
+                    chunk = 1
+                    print("[mode] streaming (chunk=1)", file=sys.stderr)
+                    continue
+                if user_msg == "/burst":
+                    chunk = 128
+                    print("[mode] max-speed burst (chunk=128)", file=sys.stderr)
+                    continue
+                if user_msg.startswith("/tokens "):
+                    try:
+                        max_tokens = max(1, min(int(user_msg.split()[1]), max_ctx - 1))
+                        print(f"[max_tokens] {max_tokens}", file=sys.stderr)
+                    except ValueError:
+                        print("[error] usage: /tokens <N>", file=sys.stderr)
+                    continue
+                if user_msg == "/help":
+                    print("  /stream, /burst, /tokens <N>, /compare <prompt>, /quit", file=sys.stderr)
+                    continue
+                do_cmp = args.compare_hf
+                if user_msg.startswith("/compare "):
+                    do_cmp = True
+                    user_msg = user_msg[len("/compare "):].strip()
                 ids = tokenizer.encode(user_msg)
                 print("Completion> ", end="", flush=True)
                 res = generate_tokens_gpt2(
                     mk, weights, hf_model, tokenizer, ids, bf16_raw_bytes,
-                    max_new_tokens=args.max_tokens, chunk=args.chunk, stop_on_eos=not args.no_eos,
+                    max_new_tokens=max_tokens, chunk=chunk, stop_on_eos=not args.no_eos,
                 )
                 print(
                     f"  [{res['decode_steps']} tok | {res['us_per_tok']:.1f} us/tok | "
-                    f"{res['tok_s']:.0f} tok/s | {res['eff_tbs']:.3f} TB/s eq. raw]",
+                    f"{res['tok_s']:,.0f} tok/s | {res['eff_tbs']:.3f} TB/s eq. raw | "
+                    f"prefill {res['prefill_ms']:.1f} ms]",
                     file=sys.stderr,
                 )
+                if do_cmp:
+                    _print_hf_compare(res, time_hf_bf16(hf_model, ids, max_new_tokens=max_tokens))
         finally:
             mk.close()
         return
@@ -342,18 +550,44 @@ def main() -> None:
     print(f"[load] model={model_dir} engine={args.engine}", file=sys.stderr)
     tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
     hf_model = AutoModelForCausalLM.from_pretrained(
-        str(model_dir), torch_dtype=torch.bfloat16, attn_implementation="eager"
+        str(model_dir), dtype=torch.bfloat16, attn_implementation="eager"
     ).to("cuda").eval()
 
     packed = load_or_pack_weights(model_dir, args.engine, cache_dir=Path(args.cache_dir))
     mk = MegakernelEngine(args.engine, packed, max_ctx=args.max_ctx, allow_unplaced=args.allow_unplaced)
+    bpw = 16.0 if args.engine == "bf16" else float(packed["meta"].get("bits_per_weight", 12.02))
     print(
-        f"[ready] {args.engine} cubin={mk.cubin_sha256[:12]} placed={mk.placed} "
-        f"cluster={mk.cluster_size} topology={mk.topology}",
+        f"[ready] {args.engine} arch={mk.arch} cubin={mk.cubin_sha256[:12]} placed={mk.placed} "
+        f"cluster={mk.cluster_size} die_sms={mk.topology['side0_sms']}/{mk.topology['side1_sms']}",
         file=sys.stderr,
     )
 
     try:
+        if not args.no_warmup and (args.demo or args.prompt is None):
+            _warmup_llama(mk, hf_model, tokenizer)
+
+        if args.demo:
+            _print_banner("Llama-3.2-1B", args.engine, mk.arch, mk.topology, bpw, chunk)
+            for idx, dprompt in enumerate(LLAMA_DEMO_PROMPTS):
+                msgs = [{"role": "system", "content": args.system}, {"role": "user", "content": dprompt}]
+                ids = _as_id_list(tokenizer.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True))
+                print(f"\n{_ansi('1;34', f'[{idx + 1}/3] You>')} {dprompt}", flush=True)
+                print(f"{_ansi('1;32', 'Assistant>')} ", end="", flush=True)
+                res = generate_tokens(
+                    mk, hf_model, tokenizer, ids,
+                    max_new_tokens=max_tokens, chunk=chunk, stop_on_eos=not args.no_eos,
+                )
+                print(
+                    f"  [{res['decode_steps']} steps | {res['us_per_tok']:.2f} us/tok | "
+                    f"{res['tok_s']:,.1f} tok/s | {res['eff_tbs']:.2f} TB/s eq. | "
+                    f"prefill {res['prefill_ms']:.1f} ms]",
+                    file=sys.stderr,
+                )
+                if idx == 0:
+                    hf_res = time_hf_bf16(hf_model, ids, max_new_tokens=max_tokens)
+                    _print_hf_compare(res, hf_res)
+            return
+
         if args.prompt is not None:
             if args.chat_template:
                 msgs = [{"role": "system", "content": args.system}, {"role": "user", "content": args.prompt}]
@@ -362,14 +596,16 @@ def main() -> None:
                 ids = tokenizer.encode(args.prompt, add_special_tokens=True)
             res = generate_tokens(
                 mk, hf_model, tokenizer, ids,
-                max_new_tokens=args.max_tokens, chunk=args.chunk, stop_on_eos=not args.no_eos,
+                max_new_tokens=max_tokens, chunk=chunk, stop_on_eos=not args.no_eos,
             )
             print(
                 f"\n[stats] {res['decode_steps']} steps | {res['us_per_tok']:.2f} us/tok | "
-                f"{res['tok_s']:.1f} tok/s | {res['eff_tbs']:.2f} TB/s eff "
+                f"{res['tok_s']:,.1f} tok/s | {res['eff_tbs']:.2f} TB/s eq. "
                 f"(prefill {res['prefill_ms']:.1f} ms)",
                 file=sys.stderr,
             )
+            if args.compare_hf:
+                _print_hf_compare(res, time_hf_bf16(hf_model, ids, max_new_tokens=max_tokens))
             if args.verify:
                 m, n = verify_vs_hf(hf_model, ids, res["tokens"])
                 print(f"[verify] exact greedy prefix match vs HF BF16: {m}/{n} tokens", file=sys.stderr)
@@ -377,7 +613,7 @@ def main() -> None:
 
         # Interactive multi-turn REPL
         history = [{"role": "system", "content": args.system}]
-        print("Interactive Llama-3.2-1B B200 Megakernel chat (type /reset or /quit).", file=sys.stderr)
+        _print_banner("Llama-3.2-1B", args.engine, mk.arch, mk.topology, bpw, chunk)
         while True:
             try:
                 user_msg = input("\nYou> ").strip()
@@ -392,19 +628,44 @@ def main() -> None:
                 history = [{"role": "system", "content": args.system}]
                 print("[chat reset]", file=sys.stderr)
                 continue
+            if user_msg == "/stream":
+                chunk = 1
+                print("[mode] streaming (chunk=1)", file=sys.stderr)
+                continue
+            if user_msg == "/burst":
+                chunk = 128
+                print("[mode] max-speed burst (chunk=128)", file=sys.stderr)
+                continue
+            if user_msg.startswith("/tokens "):
+                try:
+                    max_tokens = max(1, min(int(user_msg.split()[1]), args.max_ctx - 1))
+                    print(f"[max_tokens] {max_tokens}", file=sys.stderr)
+                except ValueError:
+                    print("[error] usage: /tokens <N>", file=sys.stderr)
+                continue
+            if user_msg == "/help":
+                print("  /stream, /burst, /tokens <N>, /compare <prompt>, /reset, /quit", file=sys.stderr)
+                continue
+            do_cmp = args.compare_hf
+            if user_msg.startswith("/compare "):
+                do_cmp = True
+                user_msg = user_msg[len("/compare "):].strip()
             history.append({"role": "user", "content": user_msg})
             ids = _as_id_list(tokenizer.apply_chat_template(history, add_generation_prompt=True, tokenize=True))
             print("Assistant> ", end="", flush=True)
             res = generate_tokens(
                 mk, hf_model, tokenizer, ids,
-                max_new_tokens=args.max_tokens, chunk=args.chunk, stop_on_eos=not args.no_eos,
+                max_new_tokens=max_tokens, chunk=chunk, stop_on_eos=not args.no_eos,
             )
             history.append({"role": "assistant", "content": res["text"].strip()})
             print(
                 f"  [{res['decode_steps']} tok | {res['us_per_tok']:.1f} us/tok | "
-                f"{res['tok_s']:.0f} tok/s | {res['eff_tbs']:.2f} TB/s eff]",
+                f"{res['tok_s']:,.0f} tok/s | {res['eff_tbs']:.2f} TB/s eq. | "
+                f"prefill {res['prefill_ms']:.1f} ms]",
                 file=sys.stderr,
             )
+            if do_cmp:
+                _print_hf_compare(res, time_hf_bf16(hf_model, ids, max_new_tokens=max_tokens))
     finally:
         mk.close()
 

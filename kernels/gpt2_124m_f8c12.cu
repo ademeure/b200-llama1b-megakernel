@@ -2230,12 +2230,12 @@ gpt2_124m_f8c12_mk(
     FFMA2.FTZ R74, R34.F32x2.HI_LO, R28.F32x2.HI_LO, R74.F32x2.HI_LO // +[2:3]
     FFMA2.FTZ R74, R36.F32x2.HI_LO, R30.F32x2.HI_LO, R74.F32x2.HI_LO // +[4:5]
     FFMA2.FTZ R74, R38.F32x2.HI_LO, R72.F32x2.HI_LO, R74.F32x2.HI_LO // +[6:7]
-    FADD.FTZ R74, R74, R75                              // dot0
     BRA.U !UP5, tp2_mha_sm1                             // 1-tok fast path (cur_pos<=48!)
+    LOP3.LUT R29, R61, 0xffff0000, RZ, 0xc0, !PT        // K1[3] (hides dot0 FFMA2->FADD!)
+    SHF.L.U32 R28, R61, 0x10, RZ                        // K1[2]
+    FADD.FTZ R74, R74, R75                              // dot0
     LOP3.LUT R73, R60, 0xffff0000, RZ, 0xc0, !PT        // K1[1]
     SHF.L.U32 R72, R60, 0x10, RZ                        // K1[0]
-    LOP3.LUT R29, R61, 0xffff0000, RZ, 0xc0, !PT        // K1[3]
-    SHF.L.U32 R28, R61, 0x10, RZ                        // K1[2]
     LOP3.LUT R31, R62, 0xffff0000, RZ, 0xc0, !PT        // K1[5]
     SHF.L.U32 R30, R62, 0x10, RZ                        // K1[4]
     FMUL2.FTZ R76, R32.F32x2.HI_LO, R72.F32x2.HI_LO     // dot1
@@ -2244,13 +2244,14 @@ gpt2_124m_f8c12_mk(
     FFMA2.FTZ R76, R34.F32x2.HI_LO, R28.F32x2.HI_LO, R76.F32x2.HI_LO // +[2:3]
     FFMA2.FTZ R76, R36.F32x2.HI_LO, R30.F32x2.HI_LO, R76.F32x2.HI_LO // +[4:5]
     FFMA2.FTZ R76, R38.F32x2.HI_LO, R72.F32x2.HI_LO, R76.F32x2.HI_LO // +[6:7]
-    FADD.FTZ R75, R76, R77                              // dot1
     BRA.U UP1, tp2_mha_do_dot2                          // t2 active
+    FADD.FTZ R75, R76, R77                              // dot1 (after BRA.U for 16-cy floor)
     MOV R76, UR41                                       // dot2 = -1e30f
     MOV R77, UR41                                       // dot3 = -1e30f
     BRA.U tp2_mha_after_dots                            // skip t2/t3
     tp2_mha_do_dot2:
     LOP3.LUT R73, R64, 0xffff0000, RZ, 0xc0, !PT {S2 W- R- B2} // K2[1] (wait B2)
+    FADD.FTZ R75, R76, R77                              // dot1 (hides FFMA2->FADD behind B2!)
     SHF.L.U32 R72, R64, 0x10, RZ                        // K2[0]
     LOP3.LUT R29, R65, 0xffff0000, RZ, 0xc0, !PT        // K2[3]
     SHF.L.U32 R28, R65, 0x10, RZ                        // K2[2]
@@ -2262,8 +2263,8 @@ gpt2_124m_f8c12_mk(
     FFMA2.FTZ R76, R34.F32x2.HI_LO, R28.F32x2.HI_LO, R76.F32x2.HI_LO // +[2:3]
     FFMA2.FTZ R76, R36.F32x2.HI_LO, R30.F32x2.HI_LO, R76.F32x2.HI_LO // +[4:5]
     FFMA2.FTZ R76, R38.F32x2.HI_LO, R72.F32x2.HI_LO, R76.F32x2.HI_LO // +[6:7]
-    FADD.FTZ R76, R76, R77                              // dot2
     BRA.U UP2, tp2_mha_do_dot3                          // t3 active
+    FADD.FTZ R76, R76, R77                              // dot2 (after BRA.U for 16-cy floor)
     MOV R77, UR41                                       // dot3 = -1e30f
     BRA.U tp2_mha_after_dots                            // skip t3
     tp2_mha_do_dot3:
@@ -2279,6 +2280,7 @@ gpt2_124m_f8c12_mk(
     FFMA2.FTZ R78, R34.F32x2.HI_LO, R28.F32x2.HI_LO, R78.F32x2.HI_LO // +[2:3]
     FFMA2.FTZ R78, R36.F32x2.HI_LO, R30.F32x2.HI_LO, R78.F32x2.HI_LO // +[4:5]
     FFMA2.FTZ R78, R38.F32x2.HI_LO, R72.F32x2.HI_LO, R78.F32x2.HI_LO // +[6:7]
+    FADD.FTZ R76, R76, R77                              // dot2 (hides dot3 FFMA2->FADD!)
     FADD.FTZ R77, R78, R79                              // dot3
     tp2_mha_after_dots:
     SHFL.BFLY PT, R56, R74, 0x4, 0x1f                   // dot0 xor 4
@@ -2327,6 +2329,7 @@ gpt2_124m_f8c12_mk(
     FFMA.FTZ R49, R49, R57, R56                         // l = l*scale + sum w
     BRA.U tp2_mha_accum_v01                             // accum V
     tp2_mha_sm1:
+    FADD.FTZ R74, R74, R75                              // dot0 (after BRA.U for 16-cy floor)
     SHFL.BFLY PT, R56, R74, 0x4, 0x1f                   // dot0 xor 4
     FADD.FTZ R74, R74, R56                              // d=4
     SHFL.BFLY PT, R56, R74, 0x2, 0x1f                   // dot0 xor 2
@@ -2494,6 +2497,10 @@ gpt2_124m_f8c12_mk(
     LOP3.LUT R73, R99, 0xffff0000, RZ, 0xc0, !PT        // Kc[7]
     SHF.L.U32 R72, R99, 0x10, RZ                        // Kc[6]
     FFMA2.FTZ R74, R38.F32x2.HI_LO, R72.F32x2.HI_LO, R74.F32x2.HI_LO // +[6:7]
+    LOP3.LUT R77, R102, 0xffff0000, RZ, 0xc0, !PT       // Vc[5] (hides s_cur FFMA2->FADD!)
+    SHF.L.U32 R76, R102, 0x10, RZ                       // Vc[4]
+    LOP3.LUT R79, R103, 0xffff0000, RZ, 0xc0, !PT       // Vc[7]
+    SHF.L.U32 R78, R103, 0x10, RZ                       // Vc[6]
     FADD.FTZ R74, R74, R75                              // s_cur
     SHFL.BFLY PT, R56, R74, 0x4, 0x1f                   // xor 4
     FADD.FTZ R74, R74, R56                              // d=4
@@ -2520,10 +2527,6 @@ gpt2_124m_f8c12_mk(
     SHF.L.U32 R72, R100, 0x10, RZ                       // Vc[0]
     LOP3.LUT R75, R101, 0xffff0000, RZ, 0xc0, !PT       // Vc[3]
     SHF.L.U32 R74, R101, 0x10, RZ                       // Vc[2]
-    LOP3.LUT R77, R102, 0xffff0000, RZ, 0xc0, !PT       // Vc[5]
-    SHF.L.U32 R76, R102, 0x10, RZ                       // Vc[4]
-    LOP3.LUT R79, R103, 0xffff0000, RZ, 0xc0, !PT       // Vc[7]
-    SHF.L.U32 R78, R103, 0x10, RZ                       // Vc[6]
     @P3 FFMA2.FTZ R40, R72.F32x2.HI_LO, R56.F32x2.HI_LO, R40.F32x2.HI_LO // +p_cur*Vc[0:1]
     @P3 FFMA2.FTZ R42, R74.F32x2.HI_LO, R56.F32x2.HI_LO, R42.F32x2.HI_LO // +p_cur*Vc[2:3]
     @P3 FFMA2.FTZ R44, R76.F32x2.HI_LO, R56.F32x2.HI_LO, R44.F32x2.HI_LO // +p_cur*Vc[4:5]
@@ -3180,7 +3183,7 @@ gpt2_124m_f8c12_mk(
     ISETP.EQ.U32.AND P3, PT, R17, R28, PT               // select 1 missing lane
     tp2_w13_poll_lnp_bk_spin:
     @P3 LDG.E.64.STRONG.GPU R44, [R27.U32+UR10] {S2 W0 R- B-} // quiet 1-lane into scratch!
-    @P3 VIMNMX3.U32 R22, R44, R45, R45, PT {S6 W- R- B0} // sentinel (wait B0)
+    @P3 VIMNMX3.U32 R22, R44, R45, R45, PT {S7 W- R- B0} // sentinel (wait B0)
     @P3 ISETP.EQ.U32.AND P3, PT, R22, RZ, P3            // still 0?
     @P3 BRA.U.ANY tp2_w13_poll_lnp_bk_spin                           // spin 1 lane (R32..35 intact!)
     BRA.U tp2_w13_poll_lnp                                   // sticky re-poll remaining!
@@ -3203,7 +3206,7 @@ gpt2_124m_f8c12_mk(
     ISETP.EQ.U32.AND P3, PT, R17, R28, PT               // select 1 missing lane
     tp2_w13_poll_lnf_bk_spin:
     @P3 LDG.E.64.STRONG.GPU R44, [R27.U32+UR10] {S2 W0 R- B-} // quiet 1-lane into scratch!
-    @P3 VIMNMX3.U32 R22, R44, R45, R45, PT {S6 W- R- B0} // sentinel (wait B0)
+    @P3 VIMNMX3.U32 R22, R44, R45, R45, PT {S7 W- R- B0} // sentinel (wait B0)
     @P3 ISETP.EQ.U32.AND P3, PT, R22, RZ, P3            // still 0?
     @P3 BRA.U.ANY tp2_w13_poll_lnf_bk_spin                           // spin 1 lane (R32..35 intact!)
     BRA.U tp2_w13_poll_lnf                                   // sticky re-poll remaining!

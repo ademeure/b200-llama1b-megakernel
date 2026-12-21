@@ -39,6 +39,7 @@ from runtime import (
     _get_driver,
     detect_b200_topology,
     encode_tma_2d,
+    resolve_cubin_path,
 )
 
 KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
@@ -453,7 +454,12 @@ class GPT2XLRunner:
         )
 
         self.smem_bytes = XL_SMEM_BYTES_BY_ENGINE[engine]
-        cpath = Path(cubin_path) if cubin_path is not None else (KERNELS_DIR / f"gpt2_xl_{engine}.cubin")
+        self.arch = str(self.topo["arch"])
+        cpath = (
+            Path(cubin_path)
+            if cubin_path is not None
+            else resolve_cubin_path(f"gpt2_xl_{engine}.cubin", self.topo["cc_major"], self.topo["cc_minor"])
+        )
         self._mod, self._fn, self.cubin_sha256 = _load_cubin(
             cu, cpath, f"gpt2_xl_{engine}_mk".encode(), self.smem_bytes, allow_cluster=True
         )
@@ -639,7 +645,12 @@ class GPT2124MRunner:
         self.logits_t = torch.empty((self.vocab_raw,), dtype=torch.float32, device="cuda")
         self.out_toks_t = torch.empty((2048,), dtype=torch.int32, device="cuda")
 
-        cpath = Path(cubin_path) if cubin_path is not None else (KERNELS_DIR / f"gpt2_124m_{engine}.cubin")
+        self.arch = str(self.topo["arch"])
+        cpath = (
+            Path(cubin_path)
+            if cubin_path is not None
+            else resolve_cubin_path(f"gpt2_124m_{engine}.cubin", self.topo["cc_major"], self.topo["cc_minor"])
+        )
         self._mod, self._fn, self.cubin_sha256 = _load_cubin(
             cu, cpath, f"gpt2_124m_{engine}_mk".encode(), self.smem_bytes, allow_cluster=False
         )

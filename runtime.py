@@ -1,13 +1,13 @@
-"""Self-contained CUDA Driver API runtime for the B200 Dual-Die Single-GPU Llama-3.2-1B megakernels.
+"""Self-contained CUDA Driver API runtime for the B200/B300 Dual-Die Llama-3.2-1B megakernels.
 
 Zero custom build dependencies — uses `ctypes.CDLL("libcuda.so.1")` directly:
-  - Loads pre-compiled sm_100a `.cubin` (`kernels/bf16.cubin` or `kernels/f8c12.cubin`)
+  - Loads pre-compiled native `sm_100a` (B200) or `sm_103a` (B300) `.cubin` automatically
   - Places die-0 (`w0`, `rw0`, `em0`) and die-1 (`w1`, `rw1`, `em1`) buffers on hardware locality domains
     0 and 1 via the CUDA 13.4+ locality API (`cuMemCreate` + `CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN`)
   - Probes per-SM die ownership (`sm_side[256]`) via PTX 9.5 `%locality_domain_id` (driver >= 13.5) with
     automatic fallback to a 32 MiB pure-PTX pointer-chase latency race (driver == 13.4)
   - Encodes 2D TMA descriptors (`cuTensorMapEncodeTiled`) and launches via `cuLaunchKernelEx`
-    with `cluster=[2, 1, 1]`, `grid=148`, `block=512`, `smem=223,232` B
+    with `cluster=[2, 1, 1]`, `grid=num_sms`, `block=512`, `smem=223,232` B
 """
 
 from __future__ import annotations
@@ -23,6 +23,19 @@ import torch
 from packer import ACT_BYTES, BF16_STAGE_BYTES, F8C12_STAGE_BYTES, N_LAYERS, build_llama3_rope_table
 
 KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
+SUPPORTED_ARCHS = {(10, 0): "sm_100a", (10, 3): "sm_103a"}
+
+
+def resolve_cubin_path(filename: str, cc_major: int, cc_minor: int) -> Path:
+    """Resolve the pre-compiled native cubin path for B200 (`sm_100a`) or B300 (`sm_103a`)."""
+    if (cc_major, cc_minor) == (10, 0):
+        return KERNELS_DIR / filename
+    if (cc_major, cc_minor) == (10, 3):
+        return KERNELS_DIR / "sm_103a" / filename
+    raise RuntimeError(
+        f"Pre-compiled pure-SASS megakernels support Blackwell B200 (sm_100a) and B300 (sm_103a); "
+        f"found compute capability sm_{cc_major}{cc_minor}."
+    )
 
 # CUDA Driver API constants (verified against CUDA 13.4 / 13.5 cuda.h)
 CU_MEM_ALLOCATION_TYPE_PINNED = 1
@@ -189,7 +202,7 @@ DONE:
 """
 
 _RACE_PROBE_PTX = """.version 8.7
-.target sm_{cc}
+.target sm_100
 .address_size 64
 
 .visible .entry chain_init(
@@ -637,8 +650,13 @@ def detect_b200_topology(allow_unplaced: bool = False) -> tuple[bytes, bool, dic
     cc_min = cu.dev_attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
     num_sms = cu.dev_attr(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
     cc = cc_maj * 10 + cc_min
-    if cc_maj != 10:
-        raise RuntimeError(f"Pre-compiled sm_100a megakernels require Blackwell sm_100a (found sm_{cc_maj}{cc_min})")
+    if (cc_maj, cc_min) not in SUPPORTED_ARCHS:
+        raise RuntimeError(
+            f"Pre-compiled pure-SASS megakernels support Blackwell B200 (sm_100a) and B300 (sm_103a); "
+            f"found compute capability sm_{cc_maj}{cc_min}."
+        )
+    arch = SUPPORTED_ARCHS[(cc_maj, cc_min)]
+    gpu_name = torch.cuda.get_device_name(0)
 
     domain_count = 0
     if api >= 13040:
@@ -652,12 +670,18 @@ def detect_b200_topology(allow_unplaced: bool = False) -> tuple[bytes, bool, dic
             try:
                 guaranteed = cu.dev_attr(CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_MULTIPROCESSOR_COUNT)
                 sm_bytes, diag = _probe_sm_side_registers(cu, num_sms, cc, guaranteed)
-                diag.update(driver_api=api, domain_count=domain_count, placed=True, cluster_size=2)
+                diag.update(
+                    driver_api=api, domain_count=domain_count, placed=True, cluster_size=2,
+                    cc_major=cc_maj, cc_minor=cc_min, arch=arch, gpu_name=gpu_name,
+                )
                 return sm_bytes, True, diag
             except RuntimeError:
                 pass
         sm_bytes, diag = _probe_sm_side_race(cu, num_sms, cc)
-        diag.update(driver_api=api, domain_count=domain_count, placed=True, cluster_size=2)
+        diag.update(
+            driver_api=api, domain_count=domain_count, placed=True, cluster_size=2,
+            cc_major=cc_maj, cc_minor=cc_min, arch=arch, gpu_name=gpu_name,
+        )
         return sm_bytes, True, diag
 
     if not allow_unplaced:
@@ -674,6 +698,7 @@ def detect_b200_topology(allow_unplaced: bool = False) -> tuple[bytes, bool, dic
         "method": "unplaced_synthetic", "driver_api": api, "domain_count": domain_count,
         "num_sms": num_sms, "side0_sms": half, "side1_sms": num_sms - half,
         "placed": False, "cluster_size": 1,
+        "cc_major": cc_maj, "cc_minor": cc_min, "arch": arch, "gpu_name": gpu_name,
     }
 
 
@@ -711,11 +736,12 @@ class MegakernelEngine:
         cu = _get_driver()
         self._cu = cu
 
-        # Probe B200 topology & load cubin
+        # Probe B200/B300 topology & load native cubin
         sm_side_bytes, self.placed, self.topology = detect_b200_topology(allow_unplaced=allow_unplaced)
         self.num_sms = int(self.topology["num_sms"])
         self.cluster_size = int(self.topology["cluster_size"])
-        cubin_path = KERNELS_DIR / f"{engine}.cubin"
+        self.arch = str(self.topology["arch"])
+        cubin_path = resolve_cubin_path(f"{engine}.cubin", self.topology["cc_major"], self.topology["cc_minor"])
         cubin_bytes = cubin_path.read_bytes()
         self.cubin_sha256 = hashlib.sha256(cubin_bytes).hexdigest()
 
