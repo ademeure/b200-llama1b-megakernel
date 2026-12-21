@@ -4,8 +4,8 @@ Standalone runtime, **`RESULTS.md`-comparable benchmark & FP64 numerical fidelit
 
 | Model | Engine | Cubin | `sm_100a` SASS Insns (Active / ELF) | Bits/Weight | Architecture | Highlight (1× B200) |
 |---|---|---|---:|---:|---|---|
-| **Llama-3.2-1B** | `bf16` | `kernels/bf16.cubin` | **1,629** / 1,645 | 16.00 | N=2 Megatron-TP | **3,018.7 tok/s** (331.3 µs, **7.46 TB/s** raw) |
-| **Llama-3.2-1B** | `f8c12` | `kernels/f8c12.cubin` | **2,024** / 2,040 | 12.02 | N=2 Megatron-TP + F8C12 | **3,779.0 tok/s** (264.6 µs, **9.34 TB/s** eq. / **7.02 TB/s** raw) |
+| **Llama-3.2-1B** | `bf16` | `kernels/bf16.cubin` | **1,740** / 1,755 | 16.00 | N=2 Megatron-TP (`cl=2`, `pf=1408`) | **3,053.3 tok/s** `74/74` (`3,046.9` `76/72`, **7.54 TB/s** eq. / **7.422 TB/s** NCU) |
+| **Llama-3.2-1B** | `f8c12` | `kernels/f8c12.cubin` | **2,090** / 2,105 | 12.02 | N=2 TP + F8C12, adaptive `pf=1408/2048` (`cl=2`) | **3,802.9 tok/s** `chat.py` (`3,586.1` `76/72`, **7.036 TB/s** NCU) |
 | **GPT-2 XL (1.5B)** | `bf16` | `kernels/gpt2_xl_bf16.cubin` | **2,546** / 2,561 | 16.00 | N=2 Megatron-TP (`832/768`, `cl=4`, `pf=1024`) | **2,072.2 tok/s** `c32_s16` (**6.445 TB/s** eq. / **6.330 TB/s** prior NCU) |
 | **GPT-2 XL (1.5B)** | `f8c12` | `kernels/gpt2_xl_f8c12.cubin` | **3,054** / 3,069 | 12.02 | N=2 TP + F8C12 + adaptive `pf=1024/1` (`cl=4`) | **2,179.7 tok/s** `c32_s16` (**6.779 TB/s** eq. / **4.999 TB/s** NCU) |
 | **GPT-2 (124M)** | `bf16` | `kernels/gpt2_124m_bf16.cubin` | **2,211** / 2,226 | 16.00 | 2-Die PP, 3-Tier Zero-DRAM Layers (`cl=2`) | **9,076.5 tok/s** `c32_s16` (`110.17 µs`, **2.243 TB/s** eq.) |
@@ -28,7 +28,7 @@ Follows [`msaroufim/megakernels-vs-cuda-graphs`](https://github.com/msaroufim/me
 
 ---
 
-### 1. Llama-3.2-1B (`2,470,928,384` BF16 B, 74/74 SMs per Die)
+### 1. Llama-3.2-1B (`2,470,928,384` BF16 B, 74/74 SMs per Die — Baseline Pre-Optimization 8×3 Paired Study)
 
 Baselines: exact unmodified [`msaroufim` Graphs + PDL](baseline_msaroufim/) (`2ff7b2f7`, Blackwell `-DUSE_NATIVE_BF16_FMA=1` + PDL), original [Hazy Research Megakernel v1](https://github.com/HazyResearch/Megakernels/tree/7309cec801537b61fea3b50d7dfe454a6cde578e) (`7309cec8`, `GPU=B200`), and newer [Hazy Research MegaKittens v2](https://github.com/HazyResearch/Megakernels/tree/mk-v2-llama) (`mk-v2-llama`, `ebf5bc0b`, May 2026).
 
@@ -140,10 +140,12 @@ Original `openai-community/gpt2` (12L, H=768, FFN=3072, 12Q/12KV MHA, `hd=64`, t
 
 ## Real NCU (`--clock-control none --cache-control none`) DRAM, L2 & Bandwidth Profile
 
-Measured directly on a **Dual-Die Single-GPU (1× NVIDIA B200)** with single-pass Nsight Compute (`--clock-control none --cache-control none`, never `SourceCounters`). Both **Actual NCU DRAM (MB/step & TB/s)** and **Equiv. Raw TB/s** (`3,109,990,400 / µs` XL; `247,087,104 / µs` 124M) are reported separately:
+Measured directly on a **Dual-Die Single-GPU (1× NVIDIA B200)** with single-pass Nsight Compute (`--clock-control none --cache-control none`, never `SourceCounters`). Both **Actual NCU DRAM (MB/step & TB/s)** and **Equiv. Raw TB/s** (`2,470,928,384 / µs` Llama-3.2-1B; `3,109,990,400 / µs` XL; `247,087,104 / µs` 124M) are reported separately:
 
 | Kernel | Window | Actual DRAM R / W / TOT (MB/step) | Actual NCU DRAM TB/s | Equiv. Raw TB/s | L2 Hit % | Notes |
 |---|---|---:|---:|---:|---:|---|
+| **`llama1b_b200_bf16`** (`cl=2`, `pf=1408`) | `c32_s16` (1-launch) | `2,453.68` / `2.40` / **`2,456.07`** | **7.422 TB/s** | 7.467 TB/s | 49.79% | `dur=330.91 µs/st`; real Llama-3.2-1B weights |
+| **`llama1b_b200_f8c12`** (`cl=2`, `pf=1408`) | `c32_s16` (1-launch) | `1,811.91` / `2.39` / **`1,814.30`** | **7.036 TB/s** | 9.583 TB/s | 50.43% | `dur=257.85 µs/st`; **−26.1%** DRAM vs `bf16` |
 | **`gpt2_124m_bf16`** (`cl=2`) | `c32_s48` (1-launch) | `89.70` / `0.79` / **`90.49`** | **0.787 TB/s** | 2.150 TB/s | 62.83% | `dur=114.92 µs/st`; includes step-0 cold fill |
 | **`gpt2_124m_lm_f8`** (`cl=2`) | `c32_s48` (1-launch) | `70.27` / `0.79` / **`71.06`** | **0.627 TB/s** | 2.180 TB/s | 67.71% | `dur=113.32 µs/st`; **−21.5%** DRAM vs `bf16` |
 | **`gpt2_124m_f8c12`** (`cl=2`, `cap=56`) | `c32_s48` (1-launch) | `47.05` / `0.69` / **`47.75`** | **0.454 TB/s** | 2.349 TB/s | 69.16% | `dur=105.19 µs/st`; **−47.2%** DRAM vs `bf16` |
@@ -152,12 +154,17 @@ Measured directly on a **Dual-Die Single-GPU (1× NVIDIA B200)** with single-pas
 | **`gpt2_xl_f8c12`** (`cl=4`, `pf=1024`) | `c32_s16` | `2,351.17` / `3.14` / **`2,354.31`** | **4.999 TB/s** | 6.604 TB/s | 50.79% | `dur=470.96 µs/st`; **−24.7%** DRAM vs `bf16` |
 | **`gpt2_xl_f8c12`** (`cl=4`, `pf=1`) | `c896_s127` | `2,612.23` / `1.26` / **`2,613.49`** | **4.801 TB/s** | 5.713 TB/s | 25.60% | `dur=544.42 µs/st`; **XL-7 LM-only W13** |
 
-*(*For `gpt2_xl_bf16` `HEAD`, Equiv. Raw TB/s uses the earlier `HEAD` NCU sweep; `gpt2_xl_f8c12` and all three 124M rows are fresh single-pass NCU measurements on the promoted cubins.)*
+*(*For `gpt2_xl_bf16` `HEAD`, Equiv. Raw TB/s uses the earlier `HEAD` NCU sweep; `llama1b_b200_bf16`, `llama1b_b200_f8c12`, `gpt2_xl_f8c12`, and all three 124M rows are fresh single-pass NCU measurements on the promoted cubins.)*
 
 ## Multi-Context Scaling (Dual-Die Single-GPU 1× NVIDIA B200, Polished Builds, `5w+10t`)
 
 | Model / Context (SKU) | `bf16` (µs/tok · tok/s · Eq. Raw TB/s) | `lm_f8` (µs/tok · tok/s · Eq. Raw TB/s) | `f8c12` (µs/tok · tok/s · Eq. Raw TB/s) |
 |---|---|---|---|
+| **Llama-3.2-1B `c32_s127`** (`76/72`) | `328.20` · `3,046.9` · `7.54` (`327.51` on `74/74`) | — | **`278.85` · `3,586.1` · `8.87`** (`pf=1408`, `−49.4 µs`) |
+| **Llama-3.2-1B `c4096_s16`** (`76/72`) | `347.92` · `2,874.2` · `7.49` | — | **`300.52` · `3,327.6` · `8.67`** (`pf=1408`, `−47.4 µs`) |
+| **Llama-3.2-1B `c8192_s16`** (`76/72`) | `365.07` · `2,739.2` · `7.51` | — | **`326.24` · `3,065.2` · `8.40`** (`pf=2048`, `−38.8 µs`) |
+| **Llama-3.2-1B `c65536_s4`** (`76/72`) | `712.07` · `1,404.4` · `6.49` | — | **`643.53` · `1,553.9` · `7.18`** (`pf=1408`, `−68.5 µs`) |
+| **Llama-3.2-1B `c131072_s4`** (`76/72`) | `1001.86` · `998.1` · `6.75` | — | **`933.16` · `1,071.6` · `7.25`** (`pf=1408`, `−68.7 µs`) |
 | **GPT-2 XL `c32_s16`** (`78/70`*) | `482.58` · `2,072.2` · `6.445` | — | **`458.78` · `2,179.7` · `6.779`** (`76/72`) |
 | **GPT-2 XL `c32_s127`** (`76/72`) | `495.49` · `2,018.2` · `6.277` | — | **`463.95` · `2,155.4` · `6.703`** (`−31.5 µs`) |
 | **GPT-2 XL `c512_s16`** (`78/70`*) | `538.12` · `1,858.3` · `5.779` | — | **`521.72` · `1,916.7` · `5.961`** (`76/72`) |
@@ -168,7 +175,7 @@ Measured directly on a **Dual-Die Single-GPU (1× NVIDIA B200)** with single-pas
 | **GPT-2 124M `c512_s16`** (`76/72`) | `136.23` · `7,340.8` · `1.814` | `140.83` · `7,100.8` · `1.755` | **`127.20` · `7,861.4` · `1.942`** (`−9.0 µs`) |
 | **GPT-2 124M `c896_s127`** (`76/72`) | `140.67` · `7,108.9` · `1.757` | `141.80` · `7,052.3` · `1.743` | **`130.63` · `7,654.9` · `1.891`** (`−10.0 µs`) |
 
-*(All 5 polished builds pass **`diff = 0.0` vs `bf16`** on every shape (`lm_f8` and `f8c12` are 100% lossless!) and strip `-611` dead `[PROF]`/`[DIAG]`/`[CLK]` & canonicalize SASS instructions plus `-269` LOC from `gpt2_runtime.py`. All `Eq. Raw TB/s` values above measure BF16-equivalent throughput; see the NCU table above for Actual NCU DRAM TB/s on **Dual-Die Single-GPU (1× NVIDIA B200)**. `76/72` rows were measured together in one container; \*`XL bf16` `c32_s16`/`c512_s16`/`c896_s127` rows are from the same-GPU `78/70` A/B where polished `gpt2_xl_bf16` beat pre-polish `HEAD` by `−14.61 µs` / `−9.85 µs` / `−32.07 µs` (`497.19 → 482.58`, `547.97 → 538.12`, `615.63 → 583.56 µs`). `gpt2_124m_f8c12` reaches **`10,089.6 tok/s`** at `c32_s48` (`99.11 µs`) and **`10,036.5 tok/s`** at `c32_s16` (`99.64 µs`). Prior end-to-end `chat.py --verify` (`"The moon orbits Earth because"`, 33 tokens): `gpt2-xl/bf16` `2,048.1 tok/s` (`33/33` vs HF BF16), `gpt2-xl/f8c12` **`2,167.4 tok/s`** (`33/33`, `eq_bf16=True`); `gpt2/bf16` `8,793.2 tok/s`, `gpt2/lm_f8` `8,918.2 tok/s`, `gpt2/f8c12` **`9,570.7 tok/s`** (all 3 identical, `eq_bf16=True`, `8/33` vs HF BF16 on this BF16 tie prompt).)*
+*(All Llama-3.2-1B and GPT-2 promoted builds pass **`diff = 0.0` vs `bf16`** on every shape (`f8c12` and `lm_f8` are 100% lossless!). On Llama-3.2-1B-Instruct (`76/72`, real weights, `5w+10t`; `3w+5t` at 64K/128K), the promoted kernels beat the prior baseline across all 5 contexts (`bf16`: `−2.61` to `−13.33 µs`; `f8c12` with adaptive `pf=1408/2048`: `−3.97` to `−8.65 µs`, and `bf16` hits `327.51 µs / 3,053.3 tok/s / 7.56 TB/s` on symmetric `74/74`). Post-promotion `chat.py --verify` (`"Explain how clouds form when warm moist air rises and cools."`, 127 decode steps, `70/78` SKU): **`llama1b/bf16`** `329.15 µs/tok | 3,038.1 tok/s | 7.51 TB/s eq.` (`125/125` exact greedy match vs HF BF16), **`llama1b/f8c12`** **`262.96 µs/tok | 3,802.9 tok/s | 9.40 TB/s eq.`** (`125/125`, 100% identical text to `bf16`). All GPT-2 builds strip `-611` dead `[PROF]`/`[DIAG]`/`[CLK]` & canonicalize SASS instructions plus `-269` LOC from `gpt2_runtime.py`. All `Eq. Raw TB/s` values above measure BF16-equivalent throughput; see the NCU table above for Actual NCU DRAM TB/s on **Dual-Die Single-GPU (1× NVIDIA B200)**. `76/72` rows were measured together in one container; \*`XL bf16` `c32_s16`/`c512_s16`/`c896_s127` rows are from the same-GPU `78/70` A/B where polished `gpt2_xl_bf16` beat pre-polish `HEAD` by `−14.61 µs` / `−9.85 µs` / `−32.07 µs` (`497.19 → 482.58`, `547.97 → 538.12`, `615.63 → 583.56 µs`). `gpt2_124m_f8c12` reaches **`10,089.6 tok/s`** at `c32_s48` (`99.11 µs`) and **`10,036.5 tok/s`** at `c32_s16` (`99.64 µs`). Prior end-to-end GPT-2 `chat.py --verify` (`"The moon orbits Earth because"`, 33 tokens): `gpt2-xl/bf16` `2,048.1 tok/s` (`33/33` vs HF BF16), `gpt2-xl/f8c12` **`2,167.4 tok/s`** (`33/33`, `eq_bf16=True`); `gpt2/bf16` `8,793.2 tok/s`, `gpt2/lm_f8` `8,918.2 tok/s`, `gpt2/f8c12` **`9,570.7 tok/s`** (all 3 identical, `eq_bf16=True`, `8/33` vs HF BF16 on this BF16 tie prompt).)*
 
 ---
 
@@ -251,18 +258,18 @@ modal run modal_app.py --mode bench --model gpt2 \
 
 ## Architecture Highlights
 
-### Llama-3.2-1B (1,629 / 2,024 SASS Instructions — 7.46 / 9.34 TB/s)
+### Llama-3.2-1B (1,740 / 2,090 active SASS Insns — 7.54 / 9.40 TB/s eq., 7.42 / 7.04 TB/s NCU)
 - **True Dual-Die Single-GPU N=2 Megatron-TP:** Splits Llama-3.2-1B 50/50 across the B200's two on-package dies (74/74 SMs) using CUDA 13.4 locality domains (`w0/rw0/em0` on die 0, `w1/rw1/em1` on die 1) — zero cross-die weight traffic and only 2 tiny cross-die activation exchanges per layer.
 - **F=8 "Fake-M" Blackwell `tcgen05` TS (`M=128, N=8, K=16`):** Folds 8 K-stripes into both M (16 rows × 8) and N (1 tok × 8) for 100% tensor-width utilization on batch-1 decode with fine 16-row load balancing across all 148 CTAs.
-- **Direct TMEM Weight Streaming + 256B-Promoted 2D TMA L2 Prefetch:** W13 prefetches 32 KiB (BF16) / 24 KiB (F8C12) weight stages into L2 via 2 KiB TMA sinks paced by `consumed_units`; W0..7 streams directly from L2 into TMEM (`LDG.E.256` → `STTM.x32`, zero SMEM round-trip).
-- **100% Lossless 12.02 bpw F8C12 Codec:** Stores raw 8-bit mantissa/low bytes + 4-bit ROTR4 high-byte nibbles relative to a per-stage optimal half-base (`hb`, covering 16 consecutive BF16 exponents = 99.988% of weights), patching the remaining 0.012% exact outliers via flat-CSR TMEM fixups — **0 bit differences** across all weights.
-- **Zero-RTT Sentinel Activation Multicast (`cluster=[2, 1, 1]`):** Uses `+0.0 → -0.0` data-driven sentinels (`VIMNMX3.U16x2`), `STAS.128` peer DSMEM multicast, deferred-scalar RMSNorm, 12-warp Split-K HMMA attention up to 128K context, and amortized `ActSet` teardown zeroing.
+- **Direct TMEM Weight Streaming + 256B-Promoted 2D TMA L2 Prefetch:** W13 prefetches 32 KiB (BF16) / 24 KiB (F8C12) weight stages into L2 via 2 KiB TMA sinks paced by `consumed_units` (adaptive `pf=1408`, `2048` for `pos 6K..16K` on `f8c12`) with O(1) reciprocal layer division; W0..7 streams directly from L2 into TMEM (`4+4` cross-iter `LDG.E.256` → `STTM.x32`, zero SMEM round-trip).
+- **100% Lossless 12.02 bpw F8C12 Codec + Ported GPT-2 Optimizations:** Stores raw 8-bit mantissa/low bytes + 4-bit ROTR4 high-byte nibbles relative to a per-stage optimal half-base (`hb`, covering 16 consecutive BF16 exponents = 99.988% of weights), patching the remaining 0.012% exact outliers via lane-sharded `StageWarpMeta` preload (0 in-loop `LDG.E.64`) and a 32-lane zero-inner-FENCE escape patcher (`UBMSK.W` skips ~98% of inner `FENCE.VIEW.ASYNC.T`). Both engines share unified 4w (`n_chunks<4`) / 12w (`>=4`) attention + RoPE-overlapped past-KV pre-issue + `kv_ev_thr=1024`, W15 quiet 1-lane backoff + ticket-gate bypass, `124M-K` vectorized 128-bit embed, `124M-J` 1× `ATOMG.MAX.64`/CTA argmax, `FADD.FTZ.RM -0.0` canonicalization, and `XL-6` cold helper relocation — achieving **`0.000000` bit-exact parity** across all 5 contexts.
+- **Zero-RTT Sentinel Activation Multicast (`cluster=[2, 1, 1]`):** Uses `+0.0 → -0.0` data-driven sentinels (`VIMNMX3.U16x2`), `STAS.128` peer DSMEM multicast, deferred-scalar RMSNorm, 4w/12w Split-K HMMA attention up to 128K context, and amortized `ActSet` teardown zeroing.
 
-### GPT-2 XL 1.5B (2,760 / 3,268 active SASS Insns — 6.43 / 6.70 TB/s eq.)
+### GPT-2 XL 1.5B (2,546 / 3,054 active SASS Insns — 6.45 / 6.78 TB/s eq.)
 - **Local-First `832/768` N=2 Megatron-TP (0.00% HBM Padding):** Die 0 owns 13 attention heads (`QKV M=2496, O K=832`), Die 1 owns 12 heads (`QKV M=2304, O K=768`), matching exact `3,109,990,400 B` BF16 weight size.
-- **Static-W14 Wave-0 All-ATTN + `XL-1/4b/5/6/7` (`gpt2_xl_f8c12`):** `gpt2_xl_bf16` keeps the compact `2,760`-insn `HEAD` kernel (sawtooth-free `587.82 µs` at `c896_s127`). `gpt2_xl_f8c12` adds `XL-1` (`ns==1`: 1t Q + 2t KV), `XL-4b` (`cl=4` 2-way QKV/FC/LM + `[R24]` backoff), `XL-5` (1-task batched LM + `.NA.LTC256B`), `XL-6` (cold reloc after `EXIT`), `XL-7` (adaptive `pfw=1024` for `pos+steps <= 256`, `pfw=1` LM-only W13 for `> 256`), and `{S- R5}` STS pin — beating `bf16` on all 4 shapes (`−12.9` to `−46.1 µs`, `diff=0.0`, `33/33` vs HF BF16).
+- **Static-W14 Wave-0 All-ATTN + `XL-1/4b/5/6/7` (`gpt2_xl_f8c12`):** `gpt2_xl_bf16` keeps the compact `2,546`-insn `HEAD` kernel (sawtooth-free `583.56 µs` at `c896_s127`). `gpt2_xl_f8c12` adds `XL-1` (`ns==1`: 1t Q + 2t KV), `XL-4b` (`cl=4` 2-way QKV/FC/LM + `[R24]` backoff), `XL-5` (1-task batched LM + `.NA.LTC256B`), `XL-6` (cold reloc after `EXIT`), `XL-7` (adaptive `pfw=1024` for `pos+steps <= 256`, `pfw=1` LM-only W13 for `> 256`), and `{S- R5}` STS pin — beating `bf16` on all 4 shapes (`diff=0.0`, `33/33` vs HF BF16).
 
-### GPT-2 124M (2,262 / 2,585 / 2,874 active SASS Insns — 2-Die PP & >10,000 tok/s!)
+### GPT-2 124M (2,211 / 2,534 / 2,793 active SASS Insns — 2-Die PP & >10,000 tok/s!)
 - **2-Die Pipeline Parallelism:** Eliminates cross-die AllReduces completely — only 2 tiny handoffs/step (`L5 → L6` ~5 KiB, `L11 → LM` ~1.9 KiB) plus `STEP_END` embedding (~5 KiB), with `ZERO` TMA descriptors and `ZERO` W13 engine.
 - **3-Tier Zero-DRAM Layers + Split-K MHA (`bf16` & `lm_f8`):** Pins 16 stages/SM on-chip (8 in TMEM `192 KiB`, 8 in SMEM `192 KiB`) and keeps remaining layer stages in persisting L2 (`ELL2` + Die-1 mirror-pinning), with up-to-5-split Split-K MHA, 2-tile pipelined `LM`, `cl=2` cooperative W15, `smem_hbuf`, and `attn48` APW. `lm_f8` applies lossless F8C12 to the streaming `wte`/LM head (**−21.5%** DRAM vs `bf16`).
 - **Policy L `p_tier=21` + Belady `cap=56` (`f8c12`, `cl=2`, `10,036.7 tok/s`!):** Compresses all `5,027` stages/die to `88.37 MiB/die` (`12.02 bpw`, `diff=0.0`). Pins `0..7` in TMEM, `8..18` in SMEM (`198 KiB`), `19..20` in RF (`36 regs/warp`), and `[21, 56)` in `ELL2` with `EFL2` tail streaming (`cap=56`). Combines `cl=2` cooperative W15 (quiet 1-lane backoffs + hoisted `expect_tx=8`), deferred `h_buf` write & canonicalization, deferred `W11` KV `STG`, unrolled `W8` `w=1..3` merge, 1 `ATOMG.E.MAX.64`/CTA at `STEP_END`, hoisted `argmax_done=1` & `SHFL.BFLY`, and unrolled 1-RTT `F8C12` embedding decode (`−47.2%` DRAM vs `bf16`, **`> 10,000 tok/s`** at `c32`).
@@ -273,13 +280,13 @@ modal run modal_app.py --mode bench --model gpt2 \
 
 ```
 ├── kernels/
-│   ├── bf16.cubin / llama1b_b200_bf16.cu       # Llama-3.2-1B 1,629-insn uncompressed pure-SASS
-│   ├── f8c12.cubin / llama1b_b200_f8c12.cu     # Llama-3.2-1B 2,024-insn lossless F8C12 pure-SASS
-│   ├── gpt2_xl_bf16.{cubin,cu}                 # GPT-2 XL 2,760-insn uncompressed pure-SASS (cl=4)
-│   ├── gpt2_xl_f8c12.{cubin,cu}                # GPT-2 XL 3,268-insn lossless F8C12 pure-SASS (cl=4, pf=1024/1)
-│   ├── gpt2_124m_bf16.{cubin,cu}               # GPT-2 124M 2,262-insn 3-tier Zero-DRAM layers (cl=2)
-│   ├── gpt2_124m_lm_f8.{cubin,cu}              # GPT-2 124M 2,585-insn selective LM-only F8C12 (cl=2)
-│   ├── gpt2_124m_f8c12.{cubin,cu}              # GPT-2 124M 2,874-insn Policy L p_tier=21 + cap=56 (cl=2)
+│   ├── bf16.cubin / llama1b_b200_bf16.cu       # Llama-3.2-1B 1,740-insn uncompressed pure-SASS (cl=2)
+│   ├── f8c12.cubin / llama1b_b200_f8c12.cu     # Llama-3.2-1B 2,090-insn lossless F8C12 pure-SASS (cl=2, pf=1408/2048)
+│   ├── gpt2_xl_bf16.{cubin,cu}                 # GPT-2 XL 2,546-insn uncompressed pure-SASS (cl=4)
+│   ├── gpt2_xl_f8c12.{cubin,cu}                # GPT-2 XL 3,054-insn lossless F8C12 pure-SASS (cl=4, pf=1024/1)
+│   ├── gpt2_124m_bf16.{cubin,cu}               # GPT-2 124M 2,211-insn 3-tier Zero-DRAM layers (cl=2)
+│   ├── gpt2_124m_lm_f8.{cubin,cu}              # GPT-2 124M 2,534-insn selective LM-only F8C12 (cl=2)
+│   ├── gpt2_124m_f8c12.{cubin,cu}              # GPT-2 124M 2,793-insn Policy L p_tier=21 + cap=56 (cl=2)
 │   └── SHA256SUMS
 ├── baseline_msaroufim/                         # Verbatim msaroufim Graphs+PDL baseline (2ff7b2f7)
 ├── runtime.py                                  # Self-contained CUDA 13.4+ Driver API Llama-3.2-1B runtime

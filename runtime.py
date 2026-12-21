@@ -55,7 +55,7 @@ CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE = 0
 
 SMEM_BYTES = 223232
 BLOCK_THREADS = 512
-DEFAULT_PF_WIN = {"bf16": 1408, "f8c12": 2048}
+DEFAULT_PF_WIN = {"bf16": 1408, "f8c12": 1408}
 
 
 class LocalityUnavailable(RuntimeError):
@@ -701,7 +701,10 @@ class MegakernelEngine:
         self.lm_tiles16 = int(self.meta["lm_tiles16"])
         self.vocab = int(self.meta["vocab"])
         self.total_stages = int(self.meta["total_stages_per_die"])
-        self.pf_window_units = int(pf_window_units or DEFAULT_PF_WIN[engine])
+        self._pf_window_override = None if pf_window_units is None else int(pf_window_units)
+        self.pf_window_units = (
+            self._pf_window_override if self._pf_window_override is not None else DEFAULT_PF_WIN[engine]
+        )
         self.off_act = self.n_layers * self.max_ctx * 1024
         self.rw_bytes = self.off_act + ACT_BYTES
 
@@ -780,6 +783,13 @@ class MegakernelEngine:
             self.rw0.zero_range_async(self.off_act, ACT_BYTES, stream=st)
             self.rw1.zero_range_async(self.off_act, ACT_BYTES, stream=st)
 
+    def effective_pf_window(self, pos: int) -> int:
+        if self._pf_window_override is not None:
+            return self._pf_window_override
+        if self.engine == "f8c12" and 6144 <= int(pos) < 16384:
+            return 2048
+        return self.pf_window_units
+
     def launch(self, token_id: int, pos: int, num_steps: int = 1, stream: int | None = None) -> None:
         """Launch `num_steps` (1..256) autoregressive decode steps in a single persistent kernel."""
         if not (1 <= num_steps <= 256):
@@ -803,7 +813,7 @@ class MegakernelEngine:
         a_ctx = ctypes.c_uint32(self.max_ctx)
         a_pos = ctypes.c_uint32(int(pos))
         a_tid = ctypes.c_uint32(int(token_id))
-        a_pf = ctypes.c_uint32(self.pf_window_units)
+        a_pf = ctypes.c_uint32(self.effective_pf_window(pos))
         a_mode = ctypes.c_uint32(0)  # full 16 unique layers
         a_ns = ctypes.c_uint32(int(num_steps))
 
