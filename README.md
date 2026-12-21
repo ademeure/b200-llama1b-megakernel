@@ -1,16 +1,26 @@
 # B200 / B300 Pure-SASS Decode Megakernels — Llama-3.2-1B & GPT-2 (124M / XL 1.5B)
 
+## Human Summary
+
+This repo is the result of using [CUDA Explorer](https://github.com/ademeure/cudaexplorer) to optimize ultrafast megakernerls in pure SASS assembly (with as little CUDA as possible and no PTX). It uses a bunch of crazy tricks I came up with (including async L2 prefetch, sharding between the 2 dies in a way that minimises cross-die communication, etc.) but fully implemented by Neon 4 Gemini (with some of the components previously designed by Opus 5.5). They obliterate the world record for these workloads on a single B200 Blackwell GPU.
+
+Llama3.2 1B BF16 uncompressed achieves >3000 tok/s at the full 7.5TB/s DRAM Speed of Light (maximum realistically achievable on B200 for *any* workload) and GPT2 124M BF16 gets to a somewhat ridiculous 11,000 tok/s keeping nearly most of the model in the L2 cache.
+
+The [kernel code](kernels/llama1b_b200_bf16.cu) is complex but has a lot of documentation and comments, so it is *somewhat* comprehensible by mere mortals - open it if you dare! :)
+
+## Neon's Original Readme
+
 Standalone runtime, **`RESULTS.md`-comparable benchmark & FP64 numerical fidelity suite**, and **minimalist interactive chat/completion CLI** for **7 hand-written single-block pure-SASS persistent decode megakernels** on a **Dual-Die Single-GPU (1× NVIDIA B200 `sm_100a` / 1× NVIDIA B300 `sm_103a`)** — **0 spills, 0 stack, 0 `MEMBAR`, and 0 skipped escapes** on every F8C12 kernel:
 
-| Model | Engine | Cubin (`sm_100a` / `sm_103a`) | SASS Insns (Active / ELF) | Bits/Weight | Architecture | Highlight (1× B200 / 1× B300) |
+| Model | Engine | SASS Insns (Active / ELF) | Bits/Weight | Architecture | Highlight (1× B200 / 1× B300) |
 |---|---|---|---:|---:|---|---|
-| **Llama-3.2-1B** | `bf16` | `kernels/{,sm_103a/}bf16.cubin` | **1,746** / 1,761 | 16.00 | N=2 Megatron-TP (`cl=2`, `pf=1408`) | **3,053.3 tok/s** B200 `74/74` (**7.54 TB/s** eq. / **7.422 TB/s** NCU) · **3,001.0** B300 `74/74` |
-| **Llama-3.2-1B** | `f8c12` | `kernels/{,sm_103a/}f8c12.cubin` | **2,096** / 2,111 | 12.02 | N=2 TP + F8C12, adaptive `pf=1408/2048` (`cl=2`) | **3,838.6 tok/s** B200 `chat.py` (**7.036 TB/s** NCU) · **3,814.9** B300 `74/74` |
-| **GPT-2 XL (1.5B)** | `bf16` | `kernels/{,sm_103a/}gpt2_xl_bf16.cubin` | **2,560** / 2,578 *(2,577 `103a`)* | 16.00 | N=2 Megatron-TP (`832/768`, `cl=4`, `pf=1024`) | **2,095.9 tok/s** B200 `70/78` (**6.52 TB/s** eq. / **6.330** prior NCU) · **2,100.2** B300 `74/74` |
-| **GPT-2 XL (1.5B)** | `f8c12` | `kernels/{,sm_103a/}gpt2_xl_f8c12.cubin` | **3,068** / 3,086 *(3,085 `103a`)* | 12.02 | N=2 TP + F8C12 + adaptive `pf=1024/1` (`cl=4`) | **2,179.7 tok/s** B200 `76/72` (**4.999 TB/s** NCU) · **2,252.1** B300 `78/70` (**7.00 TB/s** eq.) |
-| **GPT-2 (124M)** | `bf16` | `kernels/{,sm_103a/}gpt2_124m_bf16.cubin` | **2,850** / 2,865 | 16.00 | N=2 Megatron-TP (`TP_v2`, `cl=1`, `cap=32 ENL2`) | **10,716 tok/s** B200 `76/72` (**1.273 TB/s** NCU) · **10,813** B300 `74/74` |
-| **GPT-2 (124M)** | `lm_f8` | `kernels/{,sm_103a/}gpt2_124m_lm_f8.cubin` | **3,279** / 3,296 *(3,294 `103a`)* | 14.76 | N=2 Megatron-TP, BF16 layers + F8C12 LM (`cl=1`) | **10,731 tok/s** B200 `76/72` (**1.269 TB/s** NCU) · **10,776** B300 `74/74` |
-| **GPT-2 (124M)** | `f8c12` | `kernels/{,sm_103a/}gpt2_124m_f8c12.cubin` | **3,264** / 3,279 | 12.25 | N=2 Megatron-TP, Policy L `p_tier=21` + `cap=48 ELL2` (`cl=1`) | **11,047 tok/s** B200 `76/72` (**−58.8%** DRAM) · **11,203** B300 `74/74` |
+| **Llama-3.2-1B** | `bf16` | **1,746** / 1,761 | 16.00 | N=2 Megatron-TP (`cl=2`, `pf=1408`) | **3,053.3 tok/s** B200 `74/74` (**7.54 TB/s** eq. / **7.422 TB/s** NCU) · **3,001.0** B300 `74/74` |
+| **Llama-3.2-1B** | `f8c12` | **2,096** / 2,111 | 12.02 | N=2 TP + F8C12, adaptive `pf=1408/2048` (`cl=2`) | **3,838.6 tok/s** B200 `chat.py` (**7.036 TB/s** NCU) · **3,814.9** B300 `74/74` |
+| **GPT-2 XL (1.5B)** | `bf16` | **2,560** / 2,578 *(2,577 `103a`)* | 16.00 | N=2 Megatron-TP (`832/768`, `cl=4`, `pf=1024`) | **2,095.9 tok/s** B200 `70/78` (**6.52 TB/s** eq. / **6.330** prior NCU) · **2,100.2** B300 `74/74` |
+| **GPT-2 XL (1.5B)** | `f8c12` | **3,068** / 3,086 *(3,085 `103a`)* | 12.02 | N=2 TP + F8C12 + adaptive `pf=1024/1` (`cl=4`) | **2,179.7 tok/s** B200 `76/72` (**4.999 TB/s** NCU) · **2,252.1** B300 `78/70` (**7.00 TB/s** eq.) |
+| **GPT-2 (124M)** | `bf16` | **2,850** / 2,865 | 16.00 | N=2 Megatron-TP (`TP_v2`, `cl=1`, `cap=32 ENL2`) | **10,716 tok/s** B200 `76/72` (**1.273 TB/s** NCU) · **10,813** B300 `74/74` |
+| **GPT-2 (124M)** | `lm_f8` | **3,279** / 3,296 *(3,294 `103a`)* | 14.76 | N=2 Megatron-TP, BF16 layers + F8C12 LM (`cl=1`) | **10,731 tok/s** B200 `76/72` (**1.269 TB/s** NCU) · **10,776** B300 `74/74` |
+| **GPT-2 (124M)** | `f8c12` | **3,264** / 3,279 | 12.25 | N=2 Megatron-TP, Policy L `p_tier=21` + `cap=48 ELL2` (`cl=1`) | **11,047 tok/s** B200 `76/72` (**−58.8%** DRAM) · **11,203** B300 `74/74` |
 
 *(See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical deep-dive, pipeline diagram, zero-`MEMBAR` sentinel proofs, and exact 14-cubin inventory.)*
 
