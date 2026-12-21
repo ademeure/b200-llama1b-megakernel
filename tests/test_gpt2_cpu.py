@@ -1,8 +1,10 @@
-"""CPU unit tests for GPT-2 (124M PP & XL TP) BF16 + F8C12 packers and reference math."""
+"""CPU unit tests for GPT-2 (124M TP_v2 & XL TP) BF16 + F8C12 packers and reference math."""
 
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -12,10 +14,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from gpt2_cuda_graph import gpt2_reference_step_f32
-from gpt2_runtime import compute_exact_mirror_apw
 from gpt2_packer import (
     S124M_BF16_BYTES,
     S124M_F8C12_BYTES,
+    S124M_O_BF16_BYTES,
     SXL_1600_BF16_BYTES,
     SXL_1600_F8C12_BYTES,
     SXL_O0_BF16_BYTES,
@@ -23,7 +25,9 @@ from gpt2_packer import (
     SXL_O1_BF16_BYTES,
     SXL_O1_F8C12_BYTES,
     SPECS,
+    load_or_pack_gpt2,
     make_synthetic_gpt2_weights,
+    model_fingerprint,
     PACK_VERSION,
     pack_f8_bf16_ksplits,
     pack_f8_bf16_staged,
@@ -88,19 +92,42 @@ def test_full_synthetic_124m_pack_and_ref() -> None:
     spec = SPECS["gpt2"]
     weights = make_synthetic_gpt2_weights(spec, seed=7)
     p_bf16 = pack_gpt2_model(weights, "bf16", verify=True)
+    p_lm = pack_gpt2_model(weights, "lm_f8", verify=True)
     p_f8 = pack_gpt2_model(weights, "f8c12", verify=True)
+
+    for eng, pk in (("bf16", p_bf16), ("lm_f8", p_lm), ("f8c12", p_f8)):
+        m = pk["meta"]
+        assert m["pack_version"] == PACK_VERSION == "v7"
+        assert m["parallel"] == "tp"
+        assert m["d0_heads"] == 6 and m["d1_heads"] == 6
+        assert m["o_stages_per_die"] == [576, 576]
+        assert m["o_bytes_per_die"] == [576 * S124M_O_BF16_BYTES] * 2
+        assert m["total_weight_elems"] == 247_087_104 // 2
+
+    assert p_bf16["meta"]["full_stages_per_die"] == [4739, 4739]
+    assert p_bf16["meta"]["o_offset_bytes"] == [4739 * S124M_BF16_BYTES] * 2
+    assert p_bf16["meta"]["layer_full_bytes_per_die"] == [3168 * S124M_BF16_BYTES] * 2
+    assert p_bf16["meta"]["raw_weight_bytes"] == 247_087_104
+
+    assert p_f8["meta"]["full_stages_per_die"] == [4739, 4739]
+    assert p_f8["meta"]["o_offset_bytes"] == [4739 * S124M_F8C12_BYTES] * 2
     for side in (0, 1):
-        n_st = p_f8["meta"]["stages_per_die"][side]
+        n_st = p_f8["meta"]["full_stages_per_die"][side]
         max_q = int((p_f8[f"em{side}"][:n_st * 8].reshape(-1, 2)[:, 1] & 0xFFFFFF).max())
         assert max_q < 32, f"124M padding escape spike on die {side}: max_q={max_q}"
-    assert p_bf16["meta"]["stages_per_die"] == [5027, 5027]
-    assert p_f8["meta"]["stages_per_die"] == [5027, 5027]
-    assert p_bf16["meta"]["layer_bytes_per_die"] == [84934656, 84934656]
-    assert p_f8["meta"]["layer_bytes_per_die"] == [63700992, 63700992]
+
+    assert p_lm["meta"]["full_stages_per_die"] == [3168, 3168]
+    assert p_lm["meta"]["o_offset_bytes"] == [3168 * S124M_BF16_BYTES] * 2
+    assert "lm0" in p_lm and "lm1" in p_lm and "em0" in p_lm and "em1" in p_lm
+    assert p_lm["meta"]["raw_weight_bytes"] == int(
+        p_lm["w0"].size + p_lm["w1"].size + p_lm["lm0"].size + p_lm["lm1"].size
+        + p_lm["em0"].nbytes + p_lm["em1"].nbytes
+    )
+    assert p_lm["meta"]["bits_per_weight"] < 16.0
     print(
-        f"PASS: full synthetic GPT-2 124M packed & verified "
-        f"(bf16={p_bf16['meta']['bits_per_weight']} bpw, f8c12={p_f8['meta']['bits_per_weight']} bpw, "
-        f"esc={p_f8['meta']['escapes_per_die']})"
+        f"PASS: full synthetic GPT-2 124M TP_v2 packed & verified "
+        f"(bf16={p_bf16['meta']['bits_per_weight']} bpw, lm_f8={p_lm['meta']['bits_per_weight']} bpw, "
+        f"f8c12={p_f8['meta']['bits_per_weight']} bpw, esc={p_f8['meta']['escapes_per_die']})"
     )
 
     k_c = torch.zeros(spec.n_layers, spec.n_head, 16, spec.head_dim)
@@ -121,7 +148,7 @@ def test_xl_mini_pack() -> None:
         n_st = p_f8["meta"]["stages_per_die"][side]
         max_q = int((p_f8[f"em{side}"][:n_st * 8].reshape(-1, 2)[:, 1] & 0xFFFFFF).max())
         assert max_q < 32, f"XL padding escape spike on die {side}: max_q={max_q}"
-    assert p_bf16["meta"]["pack_version"] == PACK_VERSION == "v6"
+    assert p_bf16["meta"]["pack_version"] == PACK_VERSION == "v7"
     # Per layer: D0 = (2*156 QKV + 100 O + 2*200 FC + 4*100 DOWN) = 1212 stages;
     #            D1 = (2*144 QKV + 100 O + 2*200 FC + 4*100 DOWN) = 1188 stages;
     # + 2*1571 = 3142 LM stages each.
@@ -388,53 +415,7 @@ def test_124m_bf16_wte_and_pin_budget() -> None:
             diff = int((decoded != w_u16[tile * 16 + row]).sum())
             assert diff == 0, f"124M BF16 wte mismatch tile={tile} row={row}: {diff}"
 
-    # Verify static my_rank stage ownership, closed-form my_total & mirror-pin APW span across die_sms=70..78.
-    half_l = spec.n_layers // 2  # 6 layers/die
-    stage_b = 24576
-    aligned_die = 82 * 1024 * 1024
-    for die_sms in (70, 72, 74, 76, 78):
-        owned = [0] * die_sms
-        d0_l2_offs = []
-        d1_l2_offs = []
-        for r in range(die_sms):
-            offs = []
-            for l in range(half_l):
-                lb = l * 576 * stage_b
-                for t in range(r, 144, die_sms):  # QKV (2304 / 16)
-                    offs.append(lb + t * stage_b)
-                if r < 48:                         # O (768 / 16)
-                    offs.append(lb + (144 + r) * stage_b)
-                for t in range(r, 192, die_sms):  # FC (3072 / 16)
-                    offs.append(lb + (192 + t) * stage_b)
-                if r < 48:                         # DOWN (768 / 16) x 4 K-stages
-                    for k in range(4):
-                        offs.append(lb + (384 + 4 * r + k) * stage_b)
-            tot = len(offs)
-            owned[r] = tot
-            qkv_n = (r < 144) + (r + die_sms < 144) + (r + 2 * die_sms < 144)
-            fc_n = (r < 192) + (r + die_sms < 192) + (r + 2 * die_sms < 192)
-            cf = half_l * (qkv_n + fc_n + (5 if r < 48 else 0))
-            assert cf == tot, f"die_sms={die_sms} r={r}: closed form {cf} != {tot}"
-            for o, off in enumerate(offs):
-                if o >= 16:
-                    d0_l2_offs.append(off)
-                if (tot - 1 - o) >= 16:
-                    d1_l2_offs.append(off + stage_b)
-        assert sum(owned) == 3456
-        min_own = min(owned)
-        pinned = sum(min(x, 16) for x in owned)
-        l2_stages = sum(max(0, x - 16) for x in owned)
-        l2_mib = (l2_stages * stage_b) / (1024 * 1024)
-        assert min_own >= 18, f"die_sms={die_sms}: min_own={min_own} < 18"
-        assert pinned == 16 * die_sms
-        assert l2_mib <= 54.75, f"die_sms={die_sms}: l2_mib={l2_mib:.2f} > 54.75"
-        d0_min = min(d0_l2_offs)
-        d1_max = max(d1_l2_offs)
-        span = (aligned_die + d1_max) - d0_min
-        assert d0_min >= 19 * 1024 * 1024, f"die_sms={die_sms}: d0_min={d0_min} < 19 MiB"
-        assert d1_max <= 61 * 1024 * 1024, f"die_sms={die_sms}: d1_max={d1_max} > 61 MiB"
-        assert span <= 128 * 1024 * 1024, f"die_sms={die_sms}: span={span} > 128 MiB"
-    print("PASS: 124M BF16 wte layout, closed-form my_total & mirror-pin APW span verified for die_sms=70..78")
+    print("PASS: 124M BF16 wte byte layout verified (group_waves=2, K=768)")
 
 
 def test_124m_f8c12_emb_and_4tier_budget() -> None:
@@ -497,94 +478,139 @@ def test_124m_f8c12_emb_and_4tier_budget() -> None:
             diff = int((decoded != w_u16[tile * 16 + row]).sum())
             assert diff == 0, f"124M F8C12 emb mismatch tile={tile} row={row}: {diff}"
 
-    # Verify 4-tier zero-DRAM budget (P = 24 = 11 TMEM + 11 SMEM + 2 RF) across die_sms=70..78.
-    stage_b = 18432
-    lm_tiles = spec.vocab_pad // 2 // 16  # 1571
-    aligned_die = 90 * 1024 * 1024
-    for half_l in (2, 6):
-        for die_sms in (70, 72, 74, 76, 78):
-            min_own = 999999
-            tot_l2 = 0
-            d0_l2_offs = []
-            d1_l2_offs = []
-            for r in range(die_sms):
-                offs = []
-                for l in range(half_l):
-                    lb = l * 576 * stage_b
-                    for t in range(r, 144, die_sms):
-                        offs.append(lb + t * stage_b)
-                    if r < 48:
-                        offs.append(lb + (144 + r) * stage_b)
-                    for t in range(r, 192, die_sms):
-                        offs.append(lb + (192 + t) * stage_b)
-                    if r < 48:
-                        for k in range(4):
-                            offs.append(lb + (384 + 4 * r + k) * stage_b)
-                lm_base = half_l * 576 * stage_b
-                for t in range(r, lm_tiles, die_sms):
-                    offs.append(lm_base + t * stage_b)
-                tot = len(offs)
-                qkv_n = (r < 144) + (r + die_sms < 144) + (r + 2 * die_sms < 144)
-                fc_n = (r < 192) + (r + die_sms < 192) + (r + 2 * die_sms < 192)
-                lm_n = (lm_tiles - 1 - r) // die_sms + 1
-                cf = half_l * (qkv_n + fc_n + (5 if r < 48 else 0)) + lm_n
-                assert cf == tot, f"hl={half_l} S={die_sms} r={r}: cf={cf} != {tot}"
-                min_own = min(min_own, tot)
-                tot_l2 += max(0, tot - 24)
-                for o, off in enumerate(offs):
-                    if o >= 24:
-                        d0_l2_offs.append(off)
-                    if (tot - 1 - o) >= 24:
-                        d1_l2_offs.append(off + stage_b)
-            assert min_own >= 24, f"hl={half_l} S={die_sms}: min_own={min_own} < 24"
-            if half_l == 6:
-                l2_mib = (tot_l2 * stage_b) / (1024 * 1024)
-                d0_min = min(d0_l2_offs)
-                d1_max = max(d1_l2_offs)
-                span = (aligned_die + d1_max) - d0_min
-                assert l2_mib <= 58.84, f"S={die_sms}: l2_mib={l2_mib:.2f} > 58.84"
-                assert span <= 128 * 1024 * 1024 + 4096, f"S={die_sms}: span={span} > 128 MiB + 4 KiB"
-                assert d0_min >= (22 * 1024 + 720) * 1024, f"S={die_sms}: d0_min={d0_min}"
-                assert d1_max <= (60 * 1024 + 736) * 1024, f"S={die_sms}: d1_max={d1_max}"
-    print("PASS: 124M F8C12 emb decode (adv escapes) & 4-tier zero-DRAM budget verified")
+    print("PASS: 124M F8C12 emb decode (adv escapes) verified")
 
 
-def test_124m_lm_f8_pack_and_roundtrip() -> None:
+def test_124m_tp2_schedule_and_deferred_ln() -> None:
+    """Verify Split-Wave bijection, UR7 == W14 - 1 (S=70..78), and GPT-2 TP deferred-LN parity."""
+    for S in (70, 72, 74, 76, 78):
+        n_layers, lm_tiles16 = 12, 1571
+        qkv, fc, o, dwn, lm = [], [], [], [], []
+        for r in range(S):
+            if r < 48:
+                setup_pl = 4
+            elif r < S - 6:
+                cnt_k, t = 0, 24 + (r - 48)
+                while t < 48:
+                    cnt_k += 1
+                    t += S - 54
+                cnt_fc, t = 0, r
+                while t < 96:
+                    cnt_fc += 1
+                    t += S - 48
+                setup_pl = cnt_k + cnt_fc
+            else:
+                cnt_fc, t = 0, r
+                while t < 96:
+                    cnt_fc += 1
+                    t += S - 48
+                setup_pl = cnt_fc
+
+            w14_pl = 0
+            if r < 24:
+                qkv.append(r); w14_pl += 1
+            elif r < 48:
+                qkv.append(r + 24); w14_pl += 1
+            elif r < S - 6:
+                t = 24 + (r - 48)
+                while t < 48:
+                    qkv.append(t); w14_pl += 1; t += S - 54
+            if r < 48:
+                o.append(r)
+            if r < 48:
+                fc.append(r); w14_pl += 1
+            else:
+                t = r
+                while t < 96:
+                    fc.append(t); w14_pl += 1; t += S - 48
+            if r < 48:
+                dwn.append(r); w14_pl += 2
+            assert setup_pl == w14_pl, f"S={S} r={r}: setup_pl={setup_pl} != w14_pl={w14_pl}"
+
+            cnt, t = 0, r
+            while t < lm_tiles16:
+                lm.append(t); cnt += 1; t += S
+            assert cnt >= 20, f"S={S} r={r}: lm_cnt={cnt} < 20"
+            assert setup_pl * n_layers + cnt - 1 == w14_pl * n_layers + cnt - 1
+
+        assert sorted(qkv) == list(range(72)), f"S={S} QKV"
+        assert sorted(fc) == list(range(96)), f"S={S} FC"
+        assert sorted(o) == list(range(48)), f"S={S} O"
+        assert sorted(dwn) == list(range(48)), f"S={S} DOWN"
+        assert sorted(lm) == list(range(lm_tiles16)), f"S={S} LM"
+
+        for ns in range(1, 7):
+            attn = []
+            for r in range(S):
+                if r >= S - 6:
+                    a = r - (S - 6)
+                elif r >= 48:
+                    a = 6 + (S - 7 - r)
+                else:
+                    a = (S - 48) + r
+                if a < 6 * ns:
+                    attn.append((a // 6, a % 6))
+            assert sorted(attn) == [(sp, hd) for sp in range(ns) for hd in range(6)], f"S={S} ns={ns}"
+
     spec = SPECS["gpt2"]
-    weights = make_synthetic_gpt2_weights(spec, seed=23)
-    p_lm = pack_gpt2_model(weights, "lm_f8", verify=True)
-    assert p_lm["meta"]["engine"] == "lm_f8"
-    assert p_lm["meta"]["layer_bytes_per_die"] == [84934656, 84934656]
-    assert "em0" in p_lm and "em1" in p_lm
-    assert p_lm["meta"]["em_bytes_per_die"] == [int(p_lm["em0"].nbytes), int(p_lm["em1"].nbytes)]
-    assert p_lm["meta"]["raw_weight_bytes"] == (
-        int(p_lm["w0"].size + p_lm["w1"].size + p_lm["em0"].nbytes + p_lm["em1"].nbytes)
-    )
-    assert p_lm["meta"]["bits_per_weight"] < 16.0
-    print(
-        f"PASS: 124M lm_f8 pack & bit-exact roundtrip "
-        f"(bpw={p_lm['meta']['bits_per_weight']}, esc={p_lm['meta']['escapes_per_die']})"
-    )
+    weights = make_synthetic_gpt2_weights(spec, seed=42)
+    pk = pack_gpt2_model(weights, "bf16", verify=False)
+    aux = pk["aux"]
+    offs = pk["meta"]["aux_offsets"]
+    h_in = torch.randn(spec.hidden, dtype=torch.float32)
+    mu = h_in.mean()
+    s = torch.rsqrt(torch.clamp((h_in * h_in).mean() - mu * mu, min=0.0) + spec.ln_eps)
+    t = mu * s
+    lyr = weights["layers"][0]
+    for side in (0, 1):
+        qs = 0 if side == 0 else 384
+        wf = torch.cat([
+            lyr["qkv_w"][qs:qs + 384], lyr["qkv_w"][768 + qs:768 + qs + 384], lyr["qkv_w"][1536 + qs:1536 + qs + 384]
+        ], 0).float()
+        bf = torch.cat([
+            lyr["qkv_b"][qs:qs + 384], lyr["qkv_b"][768 + qs:768 + qs + 384], lyr["qkv_b"][1536 + qs:1536 + qs + 384]
+        ], 0).float()
+        x = (h_in - mu) * s * lyr["ln_1_w"].float() + lyr["ln_1_b"].float()
+        ref = wf @ x + bf
+        cgb = torch.from_numpy(
+            np.frombuffer(aux, np.float32, 12 * 1152 * 2, offs[f"qkv_cgb_d{side}"]).reshape(12, 1152, 2)[0].copy()
+        )
+        got = s * (wf @ (lyr["ln_1_w"].float() * h_in)) - t * cgb[:, 0] + cgb[:, 1]
+        assert float((ref - got).abs().max()) < 1e-5
+    print("PASS: 124M TP_v2 Split-Wave bijection & deferred-LN parity verified")
 
 
-def test_compute_exact_mirror_apw() -> None:
-    # Verified 78/70 SKU values from Phase 5 B200 introspection
-    d0_bf, d1_bf = compute_exact_mirror_apw(6, 1571, 78, 70, 16, 24576, include_lm=False)
-    assert d0_bf == 23592960 and d1_bf == 63160320, f"bf16 APW mismatch: {d0_bf}, {d1_bf}"
-    d0_f8, d1_f8 = compute_exact_mirror_apw(6, 1571, 78, 70, 24, 18432, include_lm=True)
-    assert d0_f8 == 26210304 and d1_f8 == 63664128, f"f8c12 APW mismatch: {d0_f8}, {d1_f8}"
-    for sched in ("attn48", "ovl_fc48"):
-        for s0, s1 in ((78, 70), (76, 72), (74, 74)):
-            d0_s, d1_e = compute_exact_mirror_apw(6, 1571, s0, s1, 16, 24576, include_lm=False, schedule=sched)
-            # DualDieContigBuffer aligns each die to 2 MiB (84,934,656 -> 85,983,232 B)
-            aligned_die = ((6 * 576 * 24576 + (2 << 20) - 1) // (2 << 20)) * (2 << 20)
-            span = (aligned_die + d1_e) - d0_s
-            assert span <= 128 * 1024 * 1024, f"{sched} ({s0},{s1}): span={span} > 128 MiB"
-    print(
-        f"PASS: compute_exact_mirror_apw matches B200 78/70 SKU "
-        f"(bf16={d0_bf/1048576:.3f}/{d1_bf/1048576:.3f} MiB, "
-        f"f8c12={d0_f8/1048576:.3f}/{d1_f8/1048576:.3f} MiB; attn48/ovl_fc48 <= 128 MiB)"
-    )
+def test_124m_cache_roundtrip() -> None:
+    """Verify load_or_pack_gpt2 reloads w0/w1/lm0/lm1/aux/em0/em1 cleanly."""
+    spec = SPECS["gpt2"]
+    weights = make_synthetic_gpt2_weights(spec, seed=19)
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        fake_model = tmp / "model"
+        fake_model.mkdir()
+        (fake_model / "config.json").write_text('{"model_type":"gpt2"}\n')
+        fp = model_fingerprint(fake_model)
+        cache_dir = tmp / "cache"
+        for eng in ("bf16", "lm_f8", "f8c12"):
+            pk = pack_gpt2_model(weights, eng, verify=False)
+            slot = cache_dir / f"{spec.name}_{eng}_{PACK_VERSION}_{fp}"
+            slot.mkdir(parents=True, exist_ok=True)
+            for key in ("w0", "w1", "lm0", "lm1", "aux", "em0", "em1"):
+                if key in pk:
+                    pk[key].tofile(slot / f"{key}.bin")
+            (slot / "meta.json").write_text(json.dumps(pk["meta"], indent=2) + "\n")
+            reloaded = load_or_pack_gpt2(fake_model, "gpt2", eng, cache_dir=cache_dir)
+            assert reloaded["meta"] == pk["meta"]
+            assert np.array_equal(reloaded["w0"], pk["w0"])
+            assert np.array_equal(reloaded["w1"], pk["w1"])
+            assert np.array_equal(reloaded["aux"], pk["aux"])
+            if eng == "lm_f8":
+                assert np.array_equal(reloaded["lm0"], pk["lm0"])
+                assert np.array_equal(reloaded["lm1"], pk["lm1"])
+            if eng in ("lm_f8", "f8c12"):
+                assert np.array_equal(reloaded["em0"], pk["em0"])
+                assert np.array_equal(reloaded["em1"], pk["em1"])
+    print("PASS: 124M TP_v2 cache save/reload roundtrip (including lm0/lm1) verified")
 
 
 if __name__ == "__main__":
@@ -594,8 +620,8 @@ if __name__ == "__main__":
     test_xl_f8c12_emb_decode_offsets()
     test_124m_bf16_wte_and_pin_budget()
     test_124m_f8c12_emb_and_4tier_budget()
-    test_124m_lm_f8_pack_and_roundtrip()
-    test_compute_exact_mirror_apw()
+    test_124m_tp2_schedule_and_deferred_ln()
+    test_124m_cache_roundtrip()
     test_full_synthetic_124m_pack_and_ref()
     test_xl_mini_pack()
     test_deferred_ln_aux_math()

@@ -2,10 +2,10 @@
 
 Models supported:
   - `gpt2`    (124M, L=12, H=768,  n_head=12, hd=64, mlp=3072, vocab=50257->50272, max_ctx=1024)
-              2-Die Pipeline Parallelism (Die 0: L0..5 + LM half 0, Die 1: L6..11 + LM half 1).
-              Uniform 16x768 stage geometry (6 full F=8 MMA waves, 0.00% padding waste):
-                - BF16 : 24,576 B/stage (24 KiB, 48 TMEM cols = STTM.x32 + STTM.x16)
-                - F8C12: 18,432 B/stage (18 KiB = 12 KiB low + 6 KiB nib, ~12.006 bpw)
+              N=2 Megatron-TP (TP_v2, 6Q/6KV heads/die, 0.00% padding waste):
+                - 264 full K=768 stages/L (group_waves=2: QKV[72] + FC[96] + DOWN[96]) + 1,571 LM stages/die:
+                  BF16 = 24,576 B/stage (24 KiB); F8C12 = 18,432 B/stage (18 KiB, ~12.02 bpw)
+                - 48 raw-BF16 half-K O stages/L (K=384, 3 full F=8 waves = 12,288 B/stage) appended at o_offset_bytes.
   - `gpt2-xl` (1.5B, L=48, H=1600, n_head=25, hd=64, mlp=6400, vocab=50257->50272, max_ctx=1024)
               N=2 Megatron-TP (Die 0: 13 heads [QKV M=2496, O K=832], Die 1: 12 heads [QKV M=2304, O K=768]).
               Zero-padding F=8 wave geometry:
@@ -66,9 +66,9 @@ SPECS: dict[str, GPT2Spec] = {
         vocab_pad=50272,
         max_ctx=1024,
         ln_eps=1e-5,
-        parallel="pp",
-        d0_heads=12,
-        d1_heads=12,
+        parallel="tp",
+        d0_heads=6,
+        d1_heads=6,
     ),
     "gpt2-xl": GPT2Spec(
         name="gpt2-xl",
@@ -100,11 +100,12 @@ F8C12_WAVE_NIB_BYTES = M_TILE * WAVE_K // 2      # 1,024 B
 F8C12_HALF_LOW_BYTES = M_TILE * HALF_WAVE_K      # 1,024 B
 F8C12_HALF_NIB_BYTES = M_TILE * HALF_WAVE_K // 2 #   512 B
 
-PACK_VERSION = "v6"
+PACK_VERSION = "v7"
 
 # Uniform stage sizes
 S124M_BF16_BYTES = 6 * BF16_WAVE_BYTES                          # 24,576 B (24 KiB)
 S124M_F8C12_BYTES = 6 * (F8C12_WAVE_LOW_BYTES + F8C12_WAVE_NIB_BYTES)  # 18,432 B (18 KiB)
+S124M_O_BF16_BYTES = M_TILE * 384 * 2                           # 12,288 B (0x3000, 3 full F=8 waves)
 
 SXL_1600_BF16_BYTES = 12 * BF16_WAVE_BYTES + BF16_HALF_WAVE_BYTES      # 51,200 B (50 KiB)
 SXL_1600_F8C12_BYTES = (
@@ -743,17 +744,27 @@ def _iter_die_matrices_gpt2(weights: dict[str, Any], side: int):
     """Yield `(matrix_bf16, k_splits, group_waves, tag)` in exact kernel stage order."""
     spec: GPT2Spec = weights["spec"]
     h = spec.hidden
-    if spec.parallel == "pp":
-        # GPT-2 124M: Die 0 owns layers 0..5, Die 1 owns layers 6..11; both own half of LM head.
-        half_l = spec.n_layers // 2
+    if spec.name == "gpt2":
+        # GPT-2 124M TP_v2: N=2 Megatron-TP (6Q/6KV heads/die, 0.00% HBM padding).
+        # Full K=768 stages: QKV[0..71] + FC[0..95] + DOWN[0..95] (2 K-halves) per layer, then LM[0..1570].
+        # Raw-BF16 half-K O stages (K=384, 12 x 48 = 576) are appended separately at o_offset_bytes.
+        q_len = 6 * spec.head_dim  # 384
+        q_start = 0 if side == 0 else q_len
+        k_start = h + q_start
+        v_start = 2 * h + q_start
+        mh = spec.mlp_dim // 2     # 1536
+        vh = spec.vocab_pad // 2   # 25136
         ks = [(0, h)]
-        ks_down = [(k0, h) for k0 in range(0, spec.mlp_dim, h)]
-        for lyr in weights["layers"][side * half_l:(side + 1) * half_l]:
-            yield lyr["qkv_w"], ks, 2, "qkv"
-            yield lyr["o_w"], ks, 2, "o"
-            yield lyr["fc_w"], ks, 2, "fc"
-            yield lyr["down_w"], ks_down, 2, "down"
-        vh = spec.vocab_pad // 2
+        ks_down = [(0, h), (h, h)]
+        for lyr in weights["layers"]:
+            qkv = torch.cat([
+                lyr["qkv_w"][q_start:q_start + q_len],
+                lyr["qkv_w"][k_start:k_start + q_len],
+                lyr["qkv_w"][v_start:v_start + q_len],
+            ], dim=0).contiguous()
+            yield qkv, ks, 2, "qkv"
+            yield lyr["fc_w"][side * mh:(side + 1) * mh].contiguous(), ks, 2, "fc"
+            yield lyr["down_w"][:, side * mh:(side + 1) * mh].contiguous(), ks_down, 2, "down"
         yield weights["wte"][side * vh:(side + 1) * vh].contiguous(), ks, 2, "lm"
     else:
         # GPT-2 XL: N=2 Megatron-TP with Local-First 832/768 K-split (0.00% padding!).
@@ -855,64 +866,57 @@ def build_aux_buffer(weights: dict[str, Any]) -> tuple[np.ndarray, dict[str, int
     # Precomputed FP32 interleaved {c_gamma = W@gamma, c_beta = W@beta + bias} in exact die-local row order.
     h = spec.hidden
     vh = spec.vocab_pad // 2
-    if spec.parallel == "tp":
-        d0h = spec.d0_heads * spec.head_dim
-        d1h = spec.d1_heads * spec.head_dim
-        mh = spec.mlp_dim // 2
-        for side in (0, 1):
-            q_start = 0 if side == 0 else d0h
-            q_len = d0h if side == 0 else d1h
-            n_h = spec.d0_heads if side == 0 else spec.d1_heads
-            k_start = h + q_start
-            v_start = 2 * h + q_start
-            qkv_list, fc_list = [], []
-            for lyr in weights["layers"]:
-                qkv_w_s = torch.cat([
-                    lyr["qkv_w"][q_start:q_start + q_len],
-                    lyr["qkv_w"][k_start:k_start + q_len],
-                    lyr["qkv_w"][v_start:v_start + q_len],
-                ], dim=0)
-                qkv_b_s = torch.cat([
-                    lyr["qkv_b"][q_start:q_start + q_len],
-                    lyr["qkv_b"][k_start:k_start + q_len],
-                    lyr["qkv_b"][v_start:v_start + q_len],
-                ], dim=0)
-                qkv_list.append(_cgb_pair(qkv_w_s, lyr["ln_1_w"], lyr["ln_1_b"], qkv_b_s))
-                fc_w_s = lyr["fc_w"][side * mh:(side + 1) * mh]
-                fc_b_s = lyr["fc_b"][side * mh:(side + 1) * mh]
-                fc_list.append(_cgb_pair(fc_w_s, lyr["ln_2_w"], lyr["ln_2_b"], fc_b_s))
-            _push_f32(f"qkv_cgb_d{side}", torch.stack(qkv_list, dim=0))
-            _push_f32(f"fc_cgb_d{side}", torch.stack(fc_list, dim=0))
-        for side in (0, 1):
-            wte_s = weights["wte"][side * vh:(side + 1) * vh]
-            _push_f32(f"lm_cgb_d{side}", _cgb_pair(wte_s, weights["ln_f_w"], weights["ln_f_b"]))
-    else:
-        half_l = spec.n_layers // 2
-        for side in (0, 1):
-            qkv_list, fc_list = [], []
-            for lyr in weights["layers"][side * half_l:(side + 1) * half_l]:
-                qkv_list.append(_cgb_pair(lyr["qkv_w"], lyr["ln_1_w"], lyr["ln_1_b"], lyr["qkv_b"]))
-                fc_list.append(_cgb_pair(lyr["fc_w"], lyr["ln_2_w"], lyr["ln_2_b"], lyr["fc_b"]))
-            _push_f32(f"qkv_cgb_d{side}", torch.stack(qkv_list, dim=0))
-            _push_f32(f"fc_cgb_d{side}", torch.stack(fc_list, dim=0))
-        for side in (0, 1):
-            wte_s = weights["wte"][side * vh:(side + 1) * vh]
-            _push_f32(f"lm_cgb_d{side}", _cgb_pair(wte_s, weights["ln_f_w"], weights["ln_f_b"]))
+    assert spec.parallel == "tp", f"Expected parallel='tp', got {spec.parallel!r}"
+    d0h = spec.d0_heads * spec.head_dim
+    d1h = spec.d1_heads * spec.head_dim
+    mh = spec.mlp_dim // 2
+    for side in (0, 1):
+        q_start = 0 if side == 0 else d0h
+        q_len = d0h if side == 0 else d1h
+        k_start = h + q_start
+        v_start = 2 * h + q_start
+        qkv_list, fc_list = [], []
+        for lyr in weights["layers"]:
+            qkv_w_s = torch.cat([
+                lyr["qkv_w"][q_start:q_start + q_len],
+                lyr["qkv_w"][k_start:k_start + q_len],
+                lyr["qkv_w"][v_start:v_start + q_len],
+            ], dim=0)
+            qkv_b_s = torch.cat([
+                lyr["qkv_b"][q_start:q_start + q_len],
+                lyr["qkv_b"][k_start:k_start + q_len],
+                lyr["qkv_b"][v_start:v_start + q_len],
+            ], dim=0)
+            qkv_list.append(_cgb_pair(qkv_w_s, lyr["ln_1_w"], lyr["ln_1_b"], qkv_b_s))
+            fc_w_s = lyr["fc_w"][side * mh:(side + 1) * mh]
+            fc_b_s = lyr["fc_b"][side * mh:(side + 1) * mh]
+            fc_list.append(_cgb_pair(fc_w_s, lyr["ln_2_w"], lyr["ln_2_b"], fc_b_s))
+        _push_f32(f"qkv_cgb_d{side}", torch.stack(qkv_list, dim=0))
+        _push_f32(f"fc_cgb_d{side}", torch.stack(fc_list, dim=0))
+    for side in (0, 1):
+        wte_s = weights["wte"][side * vh:(side + 1) * vh]
+        _push_f32(f"lm_cgb_d{side}", _cgb_pair(wte_s, weights["ln_f_w"], weights["ln_f_b"]))
 
     offs["total_bytes"] = cursor
     return np.concatenate(chunks, axis=0), offs
 
 
 def pack_gpt2_model(weights: dict[str, Any], engine: str, verify: bool = False) -> dict[str, Any]:
-    """Pack GPT-2 (124M PP or XL TP) into die-0 / die-1 buffers for `engine` in {'bf16', 'f8c12', 'lm_f8'}."""
+    """Pack GPT-2 (124M TP_v2 or XL TP) into die-0 / die-1 buffers for `engine` in {'bf16', 'f8c12', 'lm_f8'}."""
     if engine not in ("bf16", "f8c12", "lm_f8"):
         raise ValueError(f"Unknown engine {engine!r}")
     spec: GPT2Spec = weights["spec"]
     if engine == "lm_f8" and spec.name != "gpt2":
         raise ValueError(f"engine='lm_f8' is only supported for 'gpt2' (124M), got {spec.name!r}")
+    is_124m = spec.name == "gpt2"
     has_em = engine in ("f8c12", "lm_f8")
     out: dict[str, Any] = {}
     stage_counts = [0, 0]
+    full_stage_counts = [0, 0]
+    o_stage_counts = [0, 0]
+    o_offset_bytes = [0, 0]
+    o_bytes = [0, 0]
+    layer_full_bytes = [0, 0]
     total_escs = [0, 0]
     total_elems = 0
     layer_bytes = [0, 0]
@@ -920,6 +924,7 @@ def pack_gpt2_model(weights: dict[str, Any], engine: str, verify: bool = False) 
 
     for side in (0, 1):
         bodies_list: list[np.ndarray] = []
+        lm_only_bodies: list[np.ndarray] = []
         meta_list: list[np.ndarray] = []
         esc_list: list[np.ndarray] = []
         esc_cursor = 0
@@ -932,8 +937,6 @@ def pack_gpt2_model(weights: dict[str, Any], engine: str, verify: bool = False) 
                     rec = unpack_f8_bf16_ksplits(flat_b, mat.shape[0], mat.shape[1], k_splits, group_waves=gw)
                     diff = int((mat.view(torch.uint16) != rec.view(torch.uint16)).sum())
                     assert diff == 0, f"BF16 mismatch side={side} tag={tag}: {diff}"
-                bodies_list.append(flat_b)
-                stage_counts[side] += n_st
                 nbytes = int(flat_b.size)
             else:
                 flat_b, m, e, n_st = pack_f8_c12_ksplits(mat, k_splits, group_waves=gw)
@@ -945,16 +948,49 @@ def pack_gpt2_model(weights: dict[str, Any], engine: str, verify: bool = False) 
                     m[:, :, 0] += np.uint32(esc_cursor)
                     esc_cursor += int(e.size)
                     esc_list.append(e)
-                bodies_list.append(flat_b)
                 meta_list.append(m.reshape(-1))
-                stage_counts[side] += n_st
                 nbytes = int(flat_b.size)
-            if tag == "lm":
+
+            if is_124m and tag == "lm" and engine == "lm_f8":
+                lm_only_bodies.append(flat_b)
                 lm_bytes[side] += nbytes
             else:
-                layer_bytes[side] += nbytes
+                bodies_list.append(flat_b)
+                stage_counts[side] += n_st
+                full_stage_counts[side] += n_st
+                if tag == "lm":
+                    lm_bytes[side] += nbytes
+                else:
+                    layer_bytes[side] += nbytes
+                    layer_full_bytes[side] += nbytes
 
-        out[f"w{side}"] = np.concatenate(bodies_list, axis=0)
+        if is_124m:
+            w_full = np.concatenate(bodies_list, axis=0)
+            o_bodies: list[np.ndarray] = []
+            q_len = 6 * spec.head_dim
+            q_start = 0 if side == 0 else q_len
+            for lyr in weights["layers"]:
+                o_mat = lyr["o_w"][:, q_start:q_start + q_len].contiguous()
+                total_elems += int(o_mat.numel())
+                ob = pack_f8_bf16_staged(o_mat, q_len, group_waves=2)
+                assert ob.shape == (48, S124M_O_BF16_BYTES), ob.shape
+                if verify:
+                    rec = unpack_f8_bf16_staged(ob, spec.hidden, q_len, q_len, group_waves=2)
+                    diff = int((o_mat.view(torch.uint16) != rec.view(torch.uint16)).sum())
+                    assert diff == 0, f"O BF16 mismatch side={side}: {diff}"
+                o_bodies.append(ob.reshape(-1))
+                o_stage_counts[side] += 48
+                stage_counts[side] += 48
+                o_bytes[side] += int(ob.size)
+                layer_bytes[side] += int(ob.size)
+            o_flat = np.concatenate(o_bodies, axis=0)
+            o_offset_bytes[side] = int(w_full.size)
+            out[f"w{side}"] = np.concatenate([w_full, o_flat], axis=0)
+            if engine == "lm_f8":
+                out[f"lm{side}"] = np.concatenate(lm_only_bodies, axis=0)
+        else:
+            out[f"w{side}"] = np.concatenate(bodies_list, axis=0)
+
         if has_em:
             all_meta = np.concatenate(meta_list, axis=0)
             all_esc = np.concatenate(esc_list, axis=0) if esc_list else np.zeros(0, dtype=np.uint32)
@@ -965,10 +1001,12 @@ def pack_gpt2_model(weights: dict[str, Any], engine: str, verify: bool = False) 
     out["aux"] = aux_bytes
 
     raw_weight_bytes = int(out["w0"].size + out["w1"].size)
+    if is_124m and engine == "lm_f8":
+        raw_weight_bytes += int(out["lm0"].size + out["lm1"].size)
     if has_em:
         raw_weight_bytes += int(out["em0"].nbytes + out["em1"].nbytes)
 
-    out["meta"] = {
+    meta_dict: dict[str, Any] = {
         "pack_version": PACK_VERSION,
         "model": spec.name,
         "parallel": spec.parallel,
@@ -993,6 +1031,17 @@ def pack_gpt2_model(weights: dict[str, Any], engine: str, verify: bool = False) 
         "bits_per_weight": round(8.0 * raw_weight_bytes / total_elems, 4),
         "aux_offsets": aux_offs,
     }
+    if is_124m:
+        meta_dict.update({
+            "d0_heads": spec.d0_heads,
+            "d1_heads": spec.d1_heads,
+            "full_stages_per_die": full_stage_counts,
+            "o_stages_per_die": o_stage_counts,
+            "o_offset_bytes": o_offset_bytes,
+            "layer_full_bytes_per_die": layer_full_bytes,
+            "o_bytes_per_die": o_bytes,
+        })
+    out["meta"] = meta_dict
     return out
 
 
@@ -1010,6 +1059,9 @@ def load_or_pack_gpt2(
             "w1": np.fromfile(slot / "w1.bin", dtype=np.uint8),
             "aux": np.fromfile(slot / "aux.bin", dtype=np.uint8),
         }
+        if (slot / "lm0.bin").exists():
+            data["lm0"] = np.fromfile(slot / "lm0.bin", dtype=np.uint8)
+            data["lm1"] = np.fromfile(slot / "lm1.bin", dtype=np.uint8)
         if engine in ("f8c12", "lm_f8"):
             data["em0"] = np.fromfile(slot / "em0.bin", dtype=np.uint32)
             data["em1"] = np.fromfile(slot / "em1.bin", dtype=np.uint32)
@@ -1019,7 +1071,7 @@ def load_or_pack_gpt2(
     data = pack_gpt2_model(weights, engine, verify=verify)
     if slot is not None:
         slot.mkdir(parents=True, exist_ok=True)
-        for key in ("w0", "w1", "aux", "em0", "em1"):
+        for key in ("w0", "w1", "lm0", "lm1", "aux", "em0", "em1"):
             if key in data:
                 data[key].tofile(slot / f"{key}.bin")
         (slot / "meta.json").write_text(json.dumps(data["meta"], indent=2) + "\n")
