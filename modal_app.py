@@ -38,7 +38,7 @@ image = (
         index_url="https://download.pytorch.org/whl/cu128",
     )
     .pip_install(
-        "transformers>=4.48.3,<5.0.0",
+        "transformers>=4.56.0,<5.0.0",
         "safetensors>=0.4.5",
         "numpy>=1.26.0",
         "huggingface_hub>=0.25.0",
@@ -57,7 +57,10 @@ image = (
     .add_local_dir(
         str(REPO_ROOT),
         remote_path="/app",
-        ignore=["cache", "fixtures", "results", "scratch", "ref", ".git", "__pycache__", "*.pyc"],
+        ignore=[
+            "cache", "fixtures", "results", "scratch", "ref", ".git",
+            ".venv", "venv", ".pytest_cache", "__pycache__", "*.pyc",
+        ],
     )
 )
 
@@ -67,7 +70,7 @@ app = modal.App(APP_NAME, image=image)
 _COMMON_ENV = {
     "HF_HOME": "/vol/hf_home",
     "TORCH_EXTENSIONS_DIR": "/vol/torch_ext",
-    "TORCH_CUDA_ARCH_LIST": "10.0;10.3",
+    "TORCH_CUDA_ARCH_LIST": "10.0+PTX",
     "PYTHONUNBUFFERED": "1",
 }
 

@@ -44,7 +44,13 @@ EOF
 
 if [[ "$NEED_TORCH" == "1" ]]; then
   echo "[setup] Installing PyTorch with CUDA 12.8+ wheels..."
-  pip_install torch --index-url https://download.pytorch.org/whl/cu128
+  if command -v uv >/dev/null 2>&1; then
+    uv pip install --python "$PY" --reinstall-package torch --upgrade torch \
+      --index-url https://download.pytorch.org/whl/cu128
+  else
+    "$PY" -m pip install --upgrade --force-reinstall torch \
+      --index-url https://download.pytorch.org/whl/cu128
+  fi
 else
   echo "[setup] PyTorch with CUDA >= 12.8 already installed."
 fi
@@ -55,7 +61,12 @@ pip_install -r requirements.txt
 HAS_CUDA="$("$PY" -c 'import torch; print("1" if torch.cuda.is_available() else "0")' 2>/dev/null || echo "0")"
 if [[ "$HAS_CUDA" == "1" ]]; then
   echo ""
-  "$PY" chat.py --check
+  if ! "$PY" chat.py --check; then
+    echo ""
+    echo "[setup] WARNING: Preflight check reported an issue above."
+    echo "[setup] If this GPU runs a driver older than CUDA 13.4 (R595+), pass --allow-unplaced to chat.py."
+    echo "[setup] Setup installed Python dependencies cleanly."
+  fi
 else
   echo ""
   echo "[setup] Dependencies installed (no CUDA GPU visible on this machine)."

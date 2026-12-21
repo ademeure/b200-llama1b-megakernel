@@ -341,6 +341,7 @@ class _CudaDriver:
         self.cuMemFree = bind("cuMemFree_v2", [ctypes.c_uint64])
         self.cuMemcpyHtoD = bind("cuMemcpyHtoD_v2", [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t])
         self.cuMemcpy2DAsync = bind("cuMemcpy2DAsync_v2", [ctypes.POINTER(CUDA_MEMCPY2D), ctypes.c_void_p])
+        self.cuStreamSynchronize = bind("cuStreamSynchronize", [ctypes.c_void_p])
         self.cuMemsetD8Async = bind("cuMemsetD8Async", [ctypes.c_uint64, ctypes.c_ubyte, ctypes.c_size_t, ctypes.c_void_p])
         self.cuModuleLoadData = bind("cuModuleLoadData", [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p])
         self.cuModuleUnload = bind("cuModuleUnload", [ctypes.c_void_p])
@@ -482,6 +483,11 @@ class DieBuffer:
         cp.WidthInBytes = width_bytes
         cp.Height = height
         self._cu.check(self._cu.cuMemcpy2DAsync(ctypes.byref(cp), ctypes.c_void_p(stream)), "cuMemcpy2DAsync_v2")
+        # Sync so caller-owned pageable host buffers remain valid until the DMA finishes.
+        self._cu.check(
+            self._cu.cuStreamSynchronize(ctypes.c_void_p(stream)),
+            "cuStreamSynchronize(copy_2d_from_numpy_async)",
+        )
 
     def free(self) -> None:
         if self.ptr:
@@ -721,6 +727,8 @@ class MegakernelEngine:
             raise ValueError(f"Unknown engine {engine!r}")
         self.engine = engine
         self.max_ctx = int(max_ctx)
+        if self.max_ctx <= 0:
+            raise ValueError(f"max_ctx must be positive (got {self.max_ctx})")
         self.meta = dict(packed["meta"])
         self.n_layers = int(self.meta["n_layers"])
         self.lm_tiles16 = int(self.meta["lm_tiles16"])
@@ -731,6 +739,10 @@ class MegakernelEngine:
             self._pf_window_override if self._pf_window_override is not None else DEFAULT_PF_WIN[engine]
         )
         self.off_act = self.n_layers * self.max_ctx * 1024
+        if self.off_act >= (1 << 32):
+            raise ValueError(
+                f"off_act ({self.off_act}) exceeds uint32 kernel argument limit; reduce max_ctx ({self.max_ctx})"
+            )
         self.rw_bytes = self.off_act + ACT_BYTES
 
         cu = _get_driver()
@@ -820,8 +832,12 @@ class MegakernelEngine:
         """Launch `num_steps` (1..256) autoregressive decode steps in a single persistent kernel."""
         if not (1 <= num_steps <= 256):
             raise ValueError(f"num_steps must be in 1..256 (got {num_steps})")
+        if pos < 0:
+            raise ValueError(f"pos must be non-negative (got {pos})")
         if pos + num_steps > self.max_ctx:
             raise ValueError(f"pos + num_steps ({pos + num_steps}) exceeds max_ctx ({self.max_ctx})")
+        if not (0 <= token_id < self.vocab):
+            raise ValueError(f"token_id must be in 0..{self.vocab - 1} (got {token_id})")
         st = torch.cuda.current_stream().cuda_stream if stream is None else stream
 
         a_w0 = ctypes.c_uint64(self.w0.ptr)

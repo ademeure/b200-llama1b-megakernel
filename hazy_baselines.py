@@ -88,6 +88,11 @@ class HazyV1Llama1B:
     """Original HazyResearch/Megakernels (`7309cec801`) built for B200 (`sm_100a`), matching matched_final.py."""
 
     def __init__(self, model_dir: Path, cache_dir: Path, max_ctx: int = 16384) -> None:
+        cc = torch.cuda.get_device_capability(0)
+        if cc != (10, 0):
+            raise RuntimeError(
+                f"Hazy v1 baseline adapter targets sm_100a (B200) only; found sm_{cc[0]}{cc[1]}."
+            )
         self.max_ctx = int(max_ctx)
         root, so_path = _ensure_hazy_v1_built(cache_dir)
         self.so_path = so_path
@@ -207,6 +212,11 @@ class HazyV2Llama1B:
 
     def __init__(self, weights: dict[str, Any], hf_config: dict[str, Any], cache_dir: Path,
                  max_ctx: int = 16384, cluster_size: int = 1) -> None:
+        cc = torch.cuda.get_device_capability(0)
+        if cc != (10, 0):
+            raise RuntimeError(
+                f"Hazy v2 (MegaKittens) baseline adapter targets sm_100a (B200) only; found sm_{cc[0]}{cc[1]}."
+            )
         self.max_ctx = int(max_ctx)
         self.cluster_size = int(cluster_size)
         root = _ensure_hazy_v2_cloned(cache_dir)

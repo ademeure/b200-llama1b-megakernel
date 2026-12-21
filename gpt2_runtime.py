@@ -240,7 +240,7 @@ def _launch_and_wait(
             print(f"[WATCHDOG{tag}] kernel still running after {timeout_s:.1f}s; dumping...", flush=True)
             runner.dump_hang_diagnostics()
             raise TimeoutError(f"Kernel hung > {timeout_s}s")
-        time.sleep(0.002)
+        time.sleep(0.0001)
     torch.cuda.synchronize()
     total_us = float(e0.elapsed_time(e1) * 1000.0)
     return runner.out_toks_t[:n_steps].cpu().tolist(), runner.logits_t.detach().cpu().clone(), total_us
@@ -398,12 +398,17 @@ class GPT2XLRunner:
         self.vocab_pad = int(self.meta["vocab_pad"])
         self.lm_tiles16 = int(self.meta["lm_tiles16_per_die"])
         self.max_ctx = int(max_ctx)
+        if not (64 <= self.max_ctx <= 1024 and self.max_ctx % 64 == 0):
+            raise ValueError(f"GPT-2 XL max_ctx must be a multiple of 64 in 64..1024 (got {self.max_ctx})")
         self.pf_window_units = None if pf_window_units is None else int(pf_window_units)
         self.cluster_size = int(cluster_size)
 
         cu = _get_driver()
         self._cu = cu
         self.sm_side_bytes, self.placed, self.topo, dom0, dom1 = _detect_dies(allow_unplaced)
+        s0, s1 = int(self.topo.get("side0_sms", 0)), int(self.topo.get("side1_sms", 0))
+        if s0 < 74 or s1 < 70:
+            raise ValueError(f"GPT-2 XL requires die SM split >= 74/70 (got {s0}/{s1})")
         topo_cl = int(self.topo.get("cluster_size", 1))
         if topo_cl < 2:
             self.cluster_size = 1
@@ -487,7 +492,14 @@ class GPT2XLRunner:
     def load_prefix_kv(self, k_prefix: torch.Tensor, v_prefix: torch.Tensor) -> None:
         """Load `[n_layers, seq_len, n_head, 64]` BF16 prefix K/V into Die 0 (13h) & Die 1 (12h)."""
         nl, seq_len, nh, hd = k_prefix.shape
-        assert nl == self.n_layers and nh == 25 and hd == self.head_dim and seq_len <= self.max_ctx
+        if nl != self.n_layers or nh != 25 or hd != self.head_dim:
+            raise ValueError(
+                f"Expected prefix KV shape ({self.n_layers}, seq, 25, {self.head_dim}), got {tuple(k_prefix.shape)}"
+            )
+        if seq_len < 0 or seq_len > self.max_ctx:
+            raise ValueError(f"Prefix seq_len ({seq_len}) out of range 0..{self.max_ctx}")
+        if seq_len == 0:
+            return
         for h0, h1, buf in ((0, 13, self.rw0_buf), (13, 25, self.rw1_buf)):
             k_s = k_prefix[:, :, h0:h1, :].permute(0, 2, 1, 3).to(torch.bfloat16).contiguous()
             v_s = v_prefix[:, :, h0:h1, :].permute(0, 2, 1, 3).to(torch.bfloat16).contiguous()
@@ -535,7 +547,16 @@ class GPT2XLRunner:
         self, pos: int, token_id: int, n_steps: int, grid: int | None = None, mode: int = 0, timeout_s: float = 10.0
     ) -> tuple[list[int], torch.Tensor, float]:
         """Launch persistent decode kernel for `n_steps` dependent steps; return `(tokens, logits, total_us)`."""
-        g = int(grid or self.topo["num_sms"])
+        num_sms = int(self.topo["num_sms"])
+        if grid is not None and int(grid) != num_sms:
+            raise ValueError(f"GPT-2 XL grid must equal num_sms={num_sms} (got {grid})")
+        if not (1 <= int(n_steps) <= 256):
+            raise ValueError(f"GPT-2 XL n_steps must be in 1..256 (got {n_steps})")
+        if int(pos) < 0 or int(pos) + int(n_steps) > self.max_ctx:
+            raise ValueError(f"pos={pos}, n_steps={n_steps} out of range for max_ctx={self.max_ctx}")
+        if not (0 <= int(token_id) < self.vocab_raw):
+            raise ValueError(f"token_id must be in 0..{self.vocab_raw - 1} (got {token_id})")
+        g = num_sms if grid is None else int(grid)
         if self.pf_window_units is not None:
             pfw_eff = self.pf_window_units
         elif self.engine == "f8c12":
@@ -613,6 +634,8 @@ class GPT2124MRunner:
         self.lm_tiles16 = int(self.meta["lm_tiles16_per_die"])
         self.o_byte_off = int(self.meta["o_offset_bytes"][0])
         self.max_ctx = int(max_ctx)
+        if not (1 <= self.max_ctx <= 1024):
+            raise ValueError(f"GPT-2 124M max_ctx must be in 1..1024 (got {self.max_ctx})")
         self.cluster_size = int(cluster_size)
         if self.cluster_size != 1:
             raise ValueError(f"GPT-2 124M TP_v2 requires cluster_size=1, got {self.cluster_size}")
@@ -622,6 +645,9 @@ class GPT2124MRunner:
         cu = _get_driver()
         self._cu = cu
         self.sm_side_bytes, self.placed, self.topo, dom0, dom1 = _detect_dies(allow_unplaced)
+        s0, s1 = int(self.topo.get("side0_sms", 0)), int(self.topo.get("side1_sms", 0))
+        if not (55 <= s0 <= 96 and 55 <= s1 <= 96):
+            raise ValueError(f"GPT-2 124M TP_v2 requires die SMs in 55..96 (got {s0}/{s1})")
 
         w0_raw, w1_raw = np.ascontiguousarray(packed["w0"]), np.ascontiguousarray(packed["w1"])
         assert w0_raw.size == w1_raw.size
@@ -675,7 +701,15 @@ class GPT2124MRunner:
     def load_prefix_kv(self, k_prefix: torch.Tensor, v_prefix: torch.Tensor) -> None:
         """Load `[n_layers, seq_len, 12, 64]` BF16 prefix K/V: Die 0 = heads 0..6, Die 1 = heads 6..12."""
         nl, seq_len, nh, hd = k_prefix.shape
-        assert nl == self.n_layers and nh == self.n_head and hd == self.head_dim and seq_len <= self.max_ctx
+        if nl != self.n_layers or nh != self.n_head or hd != self.head_dim:
+            raise ValueError(
+                f"Expected prefix KV shape ({self.n_layers}, seq, {self.n_head}, {self.head_dim}), "
+                f"got {tuple(k_prefix.shape)}"
+            )
+        if seq_len < 0 or seq_len > self.max_ctx:
+            raise ValueError(f"Prefix seq_len ({seq_len}) out of range 0..{self.max_ctx}")
+        if seq_len == 0:
+            return
         for side, h0, h1, buf in ((0, 0, 6, self.rw0_buf), (1, 6, 12, self.rw1_buf)):
             k_s = k_prefix[:, :, h0:h1, :].permute(0, 2, 1, 3).to(torch.bfloat16).contiguous()
             v_s = v_prefix[:, :, h0:h1, :].permute(0, 2, 1, 3).to(torch.bfloat16).contiguous()
@@ -701,13 +735,13 @@ class GPT2124MRunner:
                 base = buf.ptr + S124M_ACT_HEADER_BYTES + s * S124M_ACT_SET_STRIDE
                 ah = _dma_dump_range(self._cu, base, 0x80)
                 lnp = _dma_dump_range(self._cu, base + 0x00100, (2 * nl + 1) * 0x200)
-                qkv = _dma_dump_range(self._cu, base + 0x12000, nl * 0x1000)
+                qkv = _dma_dump_range(self._cu, base + 0x12000, nl * 0x0A00)
                 att = _dma_dump_range(self._cu, base + 0x23000, nl * 0x400)
-                mlp = _dma_dump_range(self._cu, base + 0x26000, nl * 0x1000)
+                mlp = _dma_dump_range(self._cu, base + 0x26000, nl * 0x0C00)
                 lnp_nz = [int(np.count_nonzero(lnp[i * 128 : i * 128 + 96])) for i in range(2 * nl + 1)]
-                qkv_nz = [int(np.count_nonzero(qkv[l * 1024 : l * 1024 + 576])) for l in range(nl)]
+                qkv_nz = [int(np.count_nonzero(qkv[l * 640 : l * 640 + 576])) for l in range(nl)]
                 att_nz = [int(np.count_nonzero(att[l * 256 : l * 256 + 192])) for l in range(nl)]
-                mlp_nz = [int(np.count_nonzero(mlp[l * 1024 : l * 1024 + 768])) for l in range(nl)]
+                mlp_nz = [int(np.count_nonzero(mlp[l * 768 : l * 768 + 768])) for l in range(nl)]
                 print(
                     f"[DIAG124 d{side} s{s}] argmax_done={int(ah[0])} "
                     f"lnp_nz={lnp_nz} qkv_nz={qkv_nz} att_nz={att_nz} mlp_nz={mlp_nz}",
@@ -723,7 +757,16 @@ class GPT2124MRunner:
         mode: int | None = None,
         timeout_s: float = 10.0,
     ) -> tuple[list[int], torch.Tensor, float]:
-        g = int(grid or self.topo["num_sms"])
+        num_sms = int(self.topo["num_sms"])
+        if grid is not None and int(grid) != num_sms:
+            raise ValueError(f"GPT-2 124M grid must equal num_sms={num_sms} (got {grid})")
+        if not (1 <= int(n_steps) <= 2048):
+            raise ValueError(f"GPT-2 124M n_steps must be in 1..2048 (got {n_steps})")
+        if int(pos) < 0 or int(pos) + int(n_steps) > self.max_ctx:
+            raise ValueError(f"pos={pos}, n_steps={n_steps} out of range for max_ctx={self.max_ctx}")
+        if not (0 <= int(token_id) < self.vocab_raw):
+            raise ValueError(f"token_id must be in 0..{self.vocab_raw - 1} (got {token_id})")
+        g = num_sms if grid is None else int(grid)
         mode_eff = self.default_mode if mode is None else int(mode)
         em0_p = self.em0_buf.ptr if self.em0_buf is not None else 0
         em1_p = self.em1_buf.ptr if self.em1_buf is not None else 0

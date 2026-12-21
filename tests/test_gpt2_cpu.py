@@ -613,6 +613,77 @@ def test_124m_cache_roundtrip() -> None:
     print("PASS: 124M TP_v2 cache save/reload roundtrip (including lm0/lm1) verified")
 
 
+def test_gpt2_runtime_bounds_guards() -> None:
+    """Verify GPT2XLRunner and GPT2124MRunner reject invalid ctx/grid/steps/pos/token/KV shapes."""
+    from gpt2_runtime import GPT2124MRunner, GPT2XLRunner
+
+    xl_meta = {
+        "n_layers": 48, "hidden": 1600, "head_dim": 64,
+        "vocab_raw": 50257, "vocab_pad": 50272, "lm_tiles16_per_die": 1571,
+    }
+    for bad_ctx in (0, 32, 100, 1088):
+        try:
+            GPT2XLRunner({"meta": xl_meta}, engine="bf16", max_ctx=bad_ctx)
+            raise AssertionError(f"Expected XL ValueError for max_ctx={bad_ctx}")
+        except ValueError:
+            pass
+    xl = object.__new__(GPT2XLRunner)
+    xl.n_layers, xl.head_dim, xl.vocab_raw, xl.max_ctx = 48, 64, 50257, 1024
+    xl.topo = {"num_sms": 148}
+    for kwargs in (
+        dict(pos=0, token_id=1, n_steps=0),
+        dict(pos=0, token_id=1, n_steps=257),
+        dict(pos=-1, token_id=1, n_steps=1),
+        dict(pos=1020, token_id=1, n_steps=5),
+        dict(pos=0, token_id=50257, n_steps=1),
+        dict(pos=0, token_id=1, n_steps=1, grid=140),
+    ):
+        try:
+            xl.run(**kwargs)
+            raise AssertionError(f"Expected XL run ValueError for {kwargs}")
+        except ValueError:
+            pass
+    # seq_len == 0 is an explicit no-op (never touches CUDA driver)
+    z = torch.empty((48, 0, 25, 64), dtype=torch.bfloat16)
+    xl.load_prefix_kv(z, z)
+    try:
+        bad_kv = torch.empty((48, 1025, 25, 64), dtype=torch.bfloat16)
+        xl.load_prefix_kv(bad_kv, bad_kv)
+        raise AssertionError("Expected XL load_prefix_kv ValueError for seq_len=1025")
+    except ValueError:
+        pass
+
+    m124_meta = {
+        "n_layers": 12, "hidden": 768, "n_head": 12, "head_dim": 64,
+        "vocab_raw": 50257, "vocab_pad": 50272, "lm_tiles16_per_die": 1571, "o_offset_bytes": [0, 0],
+    }
+    for bad_ctx in (0, -1, 1025):
+        try:
+            GPT2124MRunner({"meta": m124_meta}, engine="bf16", max_ctx=bad_ctx)
+            raise AssertionError(f"Expected 124M ValueError for max_ctx={bad_ctx}")
+        except ValueError:
+            pass
+    r124 = object.__new__(GPT2124MRunner)
+    r124.n_layers, r124.n_head, r124.head_dim, r124.vocab_raw, r124.max_ctx = 12, 12, 64, 50257, 1024
+    r124.topo = {"num_sms": 148}
+    for kwargs in (
+        dict(pos=0, token_id=1, n_steps=0),
+        dict(pos=0, token_id=1, n_steps=2049),
+        dict(pos=-1, token_id=1, n_steps=1),
+        dict(pos=1024, token_id=1, n_steps=1),
+        dict(pos=0, token_id=-1, n_steps=1),
+        dict(pos=0, token_id=1, n_steps=1, grid=128),
+    ):
+        try:
+            r124.run(**kwargs)
+            raise AssertionError(f"Expected 124M run ValueError for {kwargs}")
+        except ValueError:
+            pass
+    z124 = torch.empty((12, 0, 12, 64), dtype=torch.bfloat16)
+    r124.load_prefix_kv(z124, z124)
+    print("PASS: gpt2_runtime.py XL & 124M bounds guards verified")
+
+
 if __name__ == "__main__":
     test_staged_roundtrip_all_shapes()
     test_adversarial_escapes_and_special_values()
@@ -625,4 +696,5 @@ if __name__ == "__main__":
     test_full_synthetic_124m_pack_and_ref()
     test_xl_mini_pack()
     test_deferred_ln_aux_math()
+    test_gpt2_runtime_bounds_guards()
     print("ALL GPT-2 CPU TESTS PASSED")

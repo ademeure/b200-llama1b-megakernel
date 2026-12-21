@@ -1,11 +1,14 @@
 // =====================================================================================================================
-// Llama-3.2-1B Dual-Die Single-GPU (1x NVIDIA B200) Decode Megakernel — Pure SASS (100% Lossless 12.02 bpw F8C12)
+// Llama-3.2-1B Dual-Die Single-GPU (1x B200 / 1x B300) Decode Megakernel — Pure SASS (100% Lossless 12.02 bpw F8C12)
+// =====================================================================================================================
+// Implementation : Single bare `__sass__` block (0 CUDA fallback, 0 spills, 0 stack, 0 body NOPs)
+// Architecture   : Arun Demeure
+// Copyright (c) 2026 Arun Demeure
+// SPDX-License-Identifier: MIT
 // =====================================================================================================================
 // Full Llama-3.2-1B-Instruct autoregressive decode (16L, H=2048, FFN=8192, 32Q/8KV, hd=64, 128,256 vocab, tied
-// embeddings, RoPE theta=500000, RMSNorm eps=1e-5, ctx 1..131,072) on a Dual-Die Single-GPU (1x NVIDIA B200),
-// written as ONE bare `__sass__` block with zero CUDA fallback, zero spills, and zero body NOPs. Rebased onto the
-// race-hardened uncompressed architecture with 100% bit-exact lossless 12.02 bpw F8C12 BF16 weight compression
-// (24 KiB/stage body + per-warp flat-CSR escape pool). Pinned pure-CUDA ref: `llama1b_b200_f8c12_ref`.
+// embeddings, RoPE theta=500000, RMSNorm eps=1e-5, ctx 1..131,072) on a Dual-Die Single-GPU (1x B200 sm_100a /
+// 1x B300 sm_103a) with 100% bit-exact lossless 12.02 bpw F8C12 BF16 weight compression (24 KiB/stage + CSR escapes).
 //
 // F8C12 LOSSLESS 12.02 bpw FORMAT (0.75x HBM3e WEIGHT FOOTPRINT, 100% BIT-EXACT BF16):
 //   - Each 16x1024 BF16 stage (32 KiB uncompressed) packs into 24 KiB: 16 KiB low bytes + 8 KiB ROTR4 4-bit high-byte
@@ -14,27 +17,27 @@
 //   - Outlier weights outside the 16-value exponent window live in `em0`/`em1` (`StageWarpMeta` + flat-CSR `esc_pool`,
 //     0.02 bpw average) and are patched directly into TMEM by W0..7 (and into `h_loc` SMEM during tied Embed lookup).
 //
-// HARDWARE FOOTPRINT & PORTED OPTIMIZATIONS:
-//   Grid / Cluster  : 148 persistent CTAs on 1x B200 (74/die on 2 on-package dies, N=2 TP), cluster=[2,1,1]
+// HARDWARE FOOTPRINT & OPTIMIZATIONS:
+//   Grid / Cluster  : 148 persistent CTAs on 1x B200/B300 (2 on-package dies, N=2 TP), cluster=[2,1,1] (1/2 safe)
 //   Warps / Regs    : 512 threads = 16 warps (6 engines); 122 regs/thread, 0 spills, 0 stack, max UR = 63
-//   Cubin / Tables  : 2,090 active / 2,105 ELF sm_100a SASS insns; 0 body NOPs, 0 hazards, 0 legacy-0211 pins
 //   SMEM / TMEM     : 223,232 B (218 KiB, 128 mbarriers: pf_full[0..3] at +0xe0..+0xff, tq_take at +0x3f8); 512 cols
 //   W13 Prefetcher  : 2-slot 256B-promoted 2D TMA32 (adaptive pfw=1408, 2048 for pos 6K..16K), O(1) recip_26 layer div
 //   W0..7 Unpacker  : Lane-sharded StageWarpMeta preload (0 in-loop LDG.E.64) + 32-lane zero-inner-FENCE escape patcher
 //                     (UR48:UR49 dirty-col mask via UBMSK.W skips ~98% of inner FENCE.VIEW.ASYNC.T + overlapped SHFL)
-//   Epilogues/Misc  : W15 quiet 1-lane backoff + ticket-gate bypass; 124M-K vec 128b embed; 124M-J 1x ATOMG.MAX.64/CTA
-//                     argmax; FADD.FTZ.RM -0.0 canonicalization; XL-6 cold helper relocation; 0.000000 parity vs bf16
+//   Epilogues/Misc  : W15 quiet 1-lane backoff + ticket-gate bypass; vectorized 128b embed; 1x ATOMG.MAX.64/CTA
+//                     zero-MEMBAR argmax; FADD.FTZ.RM -0.0 canonicalization; cold helper relocation; 0.000000 vs bf16
 //   Attention       : 4-warp stride-1 HMMA w/ W8/W9 pre-issue for n_chunks < 4 (ctx <= 1023 -> W0..7 stay on GEMV!),
 //                     12-warp 3-team 6-slot HMMA w/ 3-SMSP W0..2 pre-issue for n_chunks >= 4 (ctx 1K..128K)
 //
-// VERIFIED REAL-WEIGHT 1x B200 BENCHMARKS (Dual-Die Single-GPU, 76/72 SKU, 5w+10t, 0.000000 BIT-EXACT vs bf16):
-//   Workload              Latency        Throughput     Equiv. / Packed BW    Notes
-//   ------------------  -------------   ------------   --------------------   -----------------------------------------
-//   ctx =    32 (s127)   278.85 us/tok  3,586.1 tok/s  8.87 eq / 6.67 raw     pfw=1408 (3,779+ on unthrottled 74/74)
-//   ctx =  4096 (s16)    300.52 us/tok  3,327.6 tok/s  8.67 eq / 6.63 raw     pfw=1408 (0.000000 vs bf16)
-//   ctx =  8192 (s16)    326.24 us/tok  3,065.2 tok/s  8.40 eq / 6.51 raw     pfw=2048 adaptive optimum
-//   ctx =   64K (s4)     643.53 us/tok  1,553.9 tok/s  7.18 eq / 6.22 raw     pfw=1408 (0.000000 vs bf16)
-//   ctx =  128K (s4)     933.16 us/tok  1,071.6 tok/s  7.25 eq / 6.59 raw     pfw=1408 (0.000000 vs bf16)
+// VERIFIED REAL-WEIGHT BENCHMARKS (1x B200 sm_100a 76/72 & 1x B300 sm_103a 70/78, 0.000000 BIT-EXACT vs bf16):
+//   Note: Actual NCU DRAM TB/s on B200 c32_s16 = 7.036 TB/s (-26.1% DRAM vs bf16).
+//   Workload              B200 Latency    B200 tok/s     B200 Equiv. / Packed   Notes
+//   ------------------  --------------   ------------   ---------------------   ---------------------------------------
+//   ctx =    32 (s127)   278.85 us/tok    3,586.1 tok/s  8.87 eq / 6.67 raw      B300 70/78: 3,718.2 t/s (268.94 us)
+//   ctx =  4096 (s16)    300.52 us/tok    3,327.6 tok/s  8.67 eq / 6.63 raw      pfw=1408 (0.000000 vs bf16)
+//   ctx =  8192 (s16)    326.24 us/tok    3,065.2 tok/s  8.40 eq / 6.51 raw      B300 70/78: 3,217.5 t/s (310.80 us)
+//   ctx =   64K (s4)     643.53 us/tok    1,553.9 tok/s  7.18 eq / 6.22 raw      pfw=1408 (0.000000 vs bf16)
+//   ctx =  128K (s4)     933.16 us/tok    1,071.6 tok/s  7.25 eq / 6.59 raw      B300 70/78 (s8): 1,039.3 t/s (962 us)
 //
 // MEMORY & REGISTER CONTRACTS:
 //   Constant Bank c[0x0] (sm_100a 24-parameter kernel ABI, 0-cy LDCU):
@@ -3102,7 +3105,9 @@ llama1b_b200_mk(
     IMAD.WIDE.U32 R28, R28, 0x1, R90                        // 64b ptr = act_own + prev_set_off0 + v * 16
     @P0 STG.E.128.STRONG.GPU desc[UR42][R28.64+0x1000], RZ  // Zero 16B of prev ActSet (GPU-coherent L2::evict_last)
     @P0 BRA.U.ANY w811_zero_prev_actset_loop                // Next grid-strided 16B vector (bottom-tested!)
-    FENCE.VIEW.ASYNC.G                                      // Flush all 32 lanes' zeroing stores to L2 before argmax!
+    FENCE.VIEW.ASYNC.G {S- W0 R- B-}                       // Drain zeroing stores to L2 (SB0 token)
+    DEPBAR.LE SB0, 0x0                                      // Wait SB0 completion before w811_bar!
+    ERRBAR                                                  // Drain warp LSU store buffer
     UMOV UR30, UR52                                         // zeroed_step = td.step (prev ActSet clear for step+1)
     BRA.U w811_after_prev_actset_zero                       // Re-enter task dispatch!
 
@@ -3187,7 +3192,9 @@ llama1b_b200_mk(
     IADD3 R25, R25, UR29, RZ                            // v += die_sms * 512 (hits & clears R25.reuse!)
     @P0 STG.E.128.STRONG.GPU [R28.U32+UR10+0x1000], RZ  // Zero 16B of ActSet[last] with GPU-wide visibility
     @P0 BRA.U.ANY teardown_zero_last_actset_loop        // Next grid-strided stripe (bottom-tested!)
-    FENCE.VIEW.ASYNC.G                                  // Flush all 512 threads' zeroing stores before Barrier 2!
+    FENCE.VIEW.ASYNC.G {S- W0 R- B-}                    // Drain zeroing stores to L2 (SB0 token)
+    DEPBAR.LE SB0, 0x0                                  // Wait SB0 completion before Barrier 2!
+    ERRBAR                                              // Drain warp LSU store buffer
     BAR.SYNC 0x0                                        // Ensure all 512 threads flushed STGs before Barrier 2
 
     // ---- Stage 4: Barrier 2 (Last-CTA Election on +0xe80) & Scalar Reset ----
@@ -3202,7 +3209,9 @@ llama1b_b200_mk(
     ISETP.LT.U32.AND P0, PT, R16, 0x1a0, PT             // P0 = (tid < 416)
     SHF.L.U32 R26, R16, 0x2, RZ                         // tid * 4 B (32b offset into act_own)
     @P0 STG.E.STRONG.GPU [R26.U32+UR10+0x900], RZ       // Parallel zero step_zero_arr + 5 scalars!
-    FENCE.VIEW.ASYNC.G                                  // Flush scalar reset stores to L2 before final CTA exit
+    FENCE.VIEW.ASYNC.G {S- W0 R- B-}                    // Drain scalar reset stores to L2 (SB0 token)
+    DEPBAR.LE SB0, 0x0                                  // Wait SB0 completion before final exit!
+    ERRBAR                                              // Drain warp LSU store buffer
     BAR.SYNC 0x0                                        // Wait all 512 threads' GPU-scoped resets
   }
 }

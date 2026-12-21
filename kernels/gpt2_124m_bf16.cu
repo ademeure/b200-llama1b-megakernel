@@ -1,11 +1,12 @@
 // =====================================================================================================================
-// GPT-2 124M Dual-Die Single-GPU (1x B200) — TP_v2 N=2 Megatron-TP Pure SASS (BF16, 16.0 bpw)
+// GPT-2 124M Dual-Die Single-GPU (1x B200 / 1x B300) — TP_v2 N=2 Megatron-TP Pure SASS (BF16, 16.0 bpw)
 // =====================================================================================================================
-// Implementation : Pure SM100a SASS megakernel (single-block reducible CFG, zero spills, zero runtime divs)
-// Architecture   : N=2 Megatron-TP (TP_v2, cl=1, 6 active engines, Split-Wave QKV/FC, 12w MHA, sticky poll)
-// License        : SPDX-License-Identifier: MIT
+// Implementation : Single bare `__sass__` block (0 CUDA fallback, 0 spills, 0 stack, REG=114)
+// Architecture   : Arun Demeure (N=2 Megatron-TP TP_v2, cl=1, Split-Wave QKV/FC, 12w MHA, sticky poll)
+// Copyright (c) 2026 Arun Demeure
+// SPDX-License-Identifier: MIT
 // =====================================================================================================================
-// Full openai-community/gpt2 decode on Dual-Die Single-GPU (1x NVIDIA B200), N=2 Megatron-TP:
+// Full openai-community/gpt2 decode on Dual-Die Single-GPU (1x B200 sm_100a / 1x B300 sm_103a), N=2 Megatron-TP:
 //   Geometry     : 12L, H=768, FFN=3072, 12Q/12KV MHA (hd=64), 6Q/6KV heads/die, tied wte 50,257->50,272,
 //                  learned wpe (max_ctx=1024), defer-scalar 1-pass FP32 LayerNorm (eps=1e-5), gelu_new (MUFU.TANH).
 //   TP Layout    : 264 full K=768 BF16 stages/L (24 KiB) + 48 raw-BF16 half-K O/L (12 KiB) + 1,571 LM/die.
@@ -14,23 +15,21 @@
 //                  always-12w stride-48 MHA (1/2-tok fast paths, unrolled Phase C merge, direct K/V_cur commit);
 //                  sticky partial-accept polling (POPC<=4 direct tail, FLO.U32 quiet backoff); 1-RTT dual-die embed.
 //
-// VERIFIED BENCHMARKS — Dual-Die Single-GPU (1x NVIDIA B200, 76/72 SKU, cl=1, 5w+10t):
+// VERIFIED BENCHMARKS — Dual-Die Single-GPU (1x B200 76/72 & 1x B300 78/70, cl=1, diff=0.0 across all 3 engines):
 //   Model bytes  : 247,087,104 B raw BF16; Equiv. Raw TB/s != Actual NCU DRAM TB/s!
 //
-//   Workload     Latency     Throughput     Equiv. Raw  Notes / Single-Pass NCU
-//   -----------  ----------  -------------  ----------  ---------------------------------------------------------------
-//   c32_s16      93.66 us    10,677 t/s     2.638 eq    12w MHA 1-tok fast path, 0.00% HBM padding
-//   c32_s48      93.32 us    10,716 t/s     2.648 eq    NCU: 119.05 MB/st, 1.273 TB/s act, L2=49.72%
-//   c32_s127     94.18 us    10,618 t/s     2.624 eq    127-step decode (crosses cur_pos=128)
-//   c512_s16     107.76 us   9,280 t/s      2.293 eq    Mid-ctx 12w split-K MHA
-//   c896_s127    115.25 us   8,677 t/s      2.144 eq    Near-max-ctx (896..1023) decode
+//   Workload     B200 Latency  B200 tok/s   Equiv. Raw  Notes / B200 NCU / B300 (78/70)
+//   -----------  ------------  -----------  ----------  ---------------------------------------------------------------
+//   c32_s16      93.66 us      10,677 t/s   2.638 eq    12w MHA 1-tok fast path, 0.00% HBM padding
+//   c32_s48      93.32 us      10,716 t/s   2.648 eq    NCU: 119.05 MB/st, 1.273 TB/s act | B300: 10,574 t/s (94.57 us)
+//   c32_s127     94.18 us      10,618 t/s   2.624 eq    127-step decode (crosses cur_pos=128)
+//   c512_s16     107.76 us     9,280 t/s    2.293 eq    Mid-ctx 12w split-K MHA
+//   c896_s127    115.25 us     8,677 t/s    2.144 eq    Near-max-ctx (896..1023) | B300: 8,601 t/s (116.27 us)
 //
 // HARDWARE FOOTPRINT & VERIFICATION:
-//   Grid / Cluster  : 148 persistent CTAs on 1x B200 (76 Die 0, 72 Die 1), cl=1, 512 threads (16 warps)
-//   Registers / Mem : REG=114/thread, 0 spills, 0 stack; SMEM=229,376 B (0x38000, 45 mbarriers)
-//   TMEM / I-Cache  : 512/512 TMEM cols (taddr == 0); 2,831 active / 2,846 ELF insns (sm_100a)
-//   Static Audits   : blk=1, maxL<=120, uncmt=0, 0 body NOPs, 0 bad mbar imm, mode=nvidia_mimicry PASS (0 bypasses)
-//   Correctness     : diff == 0.0 across bf16 == lm_f8 == f8c12 on all 10 shapes & boundaries (0 skipped escapes)
+//   Grid / Cluster  : 148 persistent CTAs on 1x B200/B300 (2 on-package dies), cl=1, 512 threads (16 warps)
+//   Registers / Mem : REG=114/thread, 0 spills, 0 stack; SMEM=229,376 B (0x38000, 45 mbarriers); 512/512 TMEM cols
+//   Correctness     : diff == 0.0 across bf16 == lm_f8 == f8c12 on sm_100a and sm_103a (zero-MEMBAR argmax)
 //
 // ---------------------------------------------------------------------------------------------------------------------
 // TERMINOLOGY GLOSSARY & MODE BITS
@@ -1255,7 +1254,11 @@ gpt2_124m_bf16_mk(
     IADD3 R26, R26, UR36, RZ                            // idx += stride
     @P0 STG.E.128.STRONG.GPU [R28.U32+UR10], RZ         // zero 16 B
     @P0 BRA.U.ANY tp2_w15_zero_loop                     // next stripe
-    FENCE.VIEW.ASYNC.G                                  // fence zero writes
+    FENCE.VIEW.ASYNC.G {S- W0 R- B-}                    // drain all 32 lanes' zero STGs (SB0)
+    DEPBAR.LE SB0, 0x0                                  // wait SB0 completion on every lane
+    ERRBAR                                              // drain warp LSU store buffer
+    MOV R25, 0xffffffff                                 // full-warp sync mask
+    WARPSYNC R25                                        // reconverge all 32 lanes before lane-0 REDG!
     ULOP3.LUT UR35, UR20, 0xff, URZ, 0xc0, !UPT         // step & 0xff
     USHF.L.U32 UR35, UR35, 0x2, URZ                     // * 4 B
     MOV R26, UR35                                       // off
@@ -2641,6 +2644,7 @@ gpt2_124m_bf16_mk(
     FSEL R32, R34, R32, P2                              // val
     SEL  R33, R35, R33, P2                              // tok
     LOP3.LUT R33, R33, 0xffffffff, RZ, 0x3c, !PT        // ~tok
+    FADD.FTZ R32, R32, RZ                               // canonicalize -0.0 -> +0.0 for tie-breaks
     SHF.R.S32.HI R34, RZ, 0x1f, R32                     // sign mask
     LOP3.LUT R34, R34, 0x80000000, RZ, 0xfc, !PT        // sortable flip
     LOP3.LUT R32, R32, R34, RZ, 0x3c, !PT               // sortable key(val)
@@ -2653,6 +2657,7 @@ gpt2_124m_bf16_mk(
     MOV R35, R32                                        // key hi
     MOV R25, 0x1                                        // inc = 1
     @P4 ATOMG.E.MAX.64.STRONG.GPU PT, R36, [R30.U32+UR10+0x700], R34 // 1 ATOMG/CTA
+    LOP3.LUT R25, R36, 0x1, R36, 0xde, !PT              // R25 == 1 (RAW dep orders MAX before ADD!)
     @P4 ATOMG.E.ADD.STRONG.GPU PT, R36, [R31.U32+UR10+0x780], R25 // die_amx_arr
     @P4 IADD3 R36, R36, 0x1, RZ                         // arrived + 1
     @P4 ISETP.EQ.U32.AND P0, PT, R36, UR6, P4           // last CTA on die?
@@ -2680,28 +2685,28 @@ gpt2_124m_bf16_mk(
     CS2R.32 R34, SR_GLOBALTIMERLO                       // timer
     @P4 STG.E [RZ.U32+UR10+0xa88], R34                  // write t_lm_done
     tp2_w811_skip_tlm:
-    @P4 LDG.E.64.STRONG.GPU R36, [R30.U32+UR10+0x700]   // own die best
-    @P4 ATOMG.E.MAX.64.STRONG.GPU PT, RZ, [R30.U32+UR10+0x680], R36 // own global_amx
-    @P4 ATOMG.E.MAX.64.STRONG.GPU PT, RZ, [R30.U32+UR8+0x680],  R36 // peer global_amx
-    @P4 ATOMG.E.ADD.STRONG.GPU PT, RZ, [R31.U32+UR10+0x800], R25 // own both_amx_arr
-    @P4 ATOMG.E.ADD.STRONG.GPU PT, RZ, [R31.U32+UR8+0x800],  R25 // peer both_amx_arr
-    tp2_w811_wait_both:
-    LDG.E.STRONG.GPU R34, [R31.U32+UR10+0x800]          // poll both_amx_arr
-    ISETP.GE.U32.AND P0, PT, R34, 0x2, PT               // >= 2?
-    VOTEU.ANY UP1, P0                                   // broadcast
-    BRA.U !UP1, tp2_w811_wait_both                      // spin
+    LDG.E.64.STRONG.GPU R36, [R30.U32+UR10+0x700]       // own die best (all lanes)
+    @P4 ATOMG.E.EXCH.64.STRONG.GPU PT, RZ, [R30.U32+UR8+0x680], R36 // publish own best to peer +0x680
+    tp2_w811_wait_peer_best:
+    LDG.E.64.STRONG.GPU R38, [R30.U32+UR10+0x680]       // sentinel-poll own +0x680 (written by peer!)
+    LOP3.LUT P0, RZ, R38, R39, RZ, 0xfc, !PT            // (lo | hi) != 0 (~tok always non-zero!)
+    @!P0 BRA.U.ANY tp2_w811_wait_peer_best              // exits once all 32 lanes read non-zero
     BRA.U !UP5, tp2_w811_skip_tamx                      // skip
     CS2R.32 R34, SR_GLOBALTIMERLO                       // timer
     @P4 STG.E [RZ.U32+UR10+0xa90], R34                  // write t_amx_done
     tp2_w811_skip_tamx:
-    LDG.E.64.STRONG.GPU R36, [R30.U32+UR10+0x680]       // winning {~tok, key}
+    ISETP.GE.U32.AND P0, PT, R36, R38, PT               // lo: own ~tok >= peer ~tok?
+    ISETP.GE.U32.AND.EX P0, PT, R37, R39, PT, P0        // 64b unsigned: own >= peer (lower tok wins)
+    SEL R36, R36, R38, P0                               // winning ~tok
     LOP3.LUT R36, R36, 0xffffffff, RZ, 0x3c, !PT        // next_tok = ~~tok
     UISETP.EQ.U32.AND UP1, UPT, UR24, URZ, UPT          // Die 0 writes out_tokens
     BRA.U !UP1, tp2_w811_skip_tok_wr                    // Die 1 skips
     LDCU.64 UR40, c[0x0][0x3d0]                  // out_tokens ptr
     USHF.L.U32 UR46, UR52, 0x2, URZ                     // step * 4 B
     MOV R27, UR46                                       // off
-    FENCE.VIEW.ASYNC.G                                  // fence
+    FENCE.VIEW.ASYNC.G {S- W0 R- B-}                    // drain prior writes (SB0)
+    DEPBAR.LE SB0, 0x0                                  // wait SB0 completion
+    ERRBAR                                              // drain warp LSU store buffer
     @P4 STG.E.STRONG.GPU [R27.U32+UR40], R36            // write out_tokens[step]
     tp2_w811_skip_tok_wr:
     BRA.U UP2, tp2_w811_done_publish                    // DONE -> publish & exit
@@ -2719,7 +2724,9 @@ gpt2_124m_bf16_mk(
     // Publish monotonic step_done = step + 1 (+0x080) BEFORE embed!
     UIADD3 UR40, UPT, UPT, UR52, 0x1, URZ               // next_step = step + 1
     MOV R35, UR40                                       // R35 = next_step
-    FENCE.VIEW.ASYNC.G                                  // fence clears
+    FENCE.VIEW.ASYNC.G {S- W0 R- B-}                    // drain clears (SB0) before step_done!
+    DEPBAR.LE SB0, 0x0                                  // wait SB0 completion
+    ERRBAR                                              // drain warp LSU store buffer
     @P4 STG.E.STRONG.GPU [RZ.U32+UR10+0x080], R35       // monotonic step_done = step + 1!
     // Owner die of next_tok runs true 1-RTT dual-die embed!
     ULOP3.LUT UR41, UR40, 0x1, URZ, 0xc0, !UPT          // next_par
@@ -2731,7 +2738,9 @@ gpt2_124m_bf16_mk(
     BRA.U !UP1, tp2_w811_amx_ok                         // non-owner returns
     BRA.U tp2_emb_bf16_dual                                     // owner writes BOTH dies!
     tp2_emb_ret:
-    FENCE.VIEW.ASYNC.G                                  // fence embed writes
+    FENCE.VIEW.ASYNC.G {S- W0 R- B-}                    // drain embed writes (SB0)
+    DEPBAR.LE SB0, 0x0                                  // wait SB0 completion
+    ERRBAR                                              // drain warp LSU store buffer
     ULOP3.LUT UP5, URZ, UR2, 0x8000, URZ, 0xc0, !UPT    // prof?
     UISETP.EQ.U32.AND UP5, UPT, UR52, 0x1, UP5          // && step == 1
     BRA.U !UP5, tp2_w811_amx_ok                         // skip
@@ -2756,7 +2765,9 @@ gpt2_124m_bf16_mk(
     UIADD3 UR40, UPT, UPT, UR52, 0x1, URZ               // n_steps
     MOV R35, UR40                                       // n_steps
     MOV R34, 0x1                                        // 1
-    FENCE.VIEW.ASYNC.G                                  // fence
+    FENCE.VIEW.ASYNC.G {S- W0 R- B-}                    // drain prior writes (SB0) before DONE
+    DEPBAR.LE SB0, 0x0                                  // wait SB0 completion
+    ERRBAR                                              // drain warp LSU store buffer
     @P4 STG.E.STRONG.GPU [RZ.U32+UR10+0x080], R35       // step_done = n_steps
     @P4 STG.E.STRONG.GPU [RZ.U32+UR10+0x100], R34       // all_done = 1
     BRA.U tp2_teardown                                  // exit
@@ -2797,7 +2808,9 @@ gpt2_124m_bf16_mk(
     IADD3 R25, R25, UR29, RZ                            // idx += stride
     @P0 STG.E.128.STRONG.GPU [R28.U32+UR10], RZ         // zero 16 B
     @P0 BRA.U.ANY tp2_td_zero_last                      // next stripe
-    FENCE.VIEW.ASYNC.G                                  // fence
+    FENCE.VIEW.ASYNC.G {S- W0 R- B-}                    // drain ActSet[last] zero STGs (SB0)
+    DEPBAR.LE SB0, 0x0                                  // wait SB0 completion
+    ERRBAR                                              // drain warp LSU store buffer
     BAR.SYNC 0x0                                        // sync
     @P5 ATOMG.E.ADD.STRONG.GPU PT, R23, [RZ.U32+UR10+0x1c0], R22 // td_arr2
     @P5 STS [UR16+0x7c0], R23                           // save order
@@ -2809,7 +2822,9 @@ gpt2_124m_bf16_mk(
     ISETP.LT.U32.AND P0, PT, R16, 0x88, PT              // tid < 136 (0x880 B)
     SHF.L.U32 R26, R16, 0x4, RZ                         // tid * 16 B
     @P0 STG.E.128.STRONG.GPU [R26.U32+UR10], RZ         // clear header (incl. +0x080 step_done!)
-    FENCE.VIEW.ASYNC.G                                  // fence
+    FENCE.VIEW.ASYNC.G {S- W0 R- B-}                    // drain header zero STGs (SB0)
+    DEPBAR.LE SB0, 0x0                                  // wait SB0 completion
+    ERRBAR                                              // drain warp LSU store buffer
     EXIT;                                               // exit
 
     // =================================================================================================================
@@ -3017,12 +3032,12 @@ gpt2_124m_bf16_mk(
     IADD3 R28, R28, R24, RZ                             // wpe + lane*16
     IADD3 R29, R29, R24, RZ                             // ln_1_w[0] + lane*16
     USHF.L.U32 UR50, UR24, 0x3, URZ                     // side * 8 B
-    UIMAD UR45, UR24, -0x6230, UR38                     // local_tok = tok - side*25136
-    USHF.R.U32.HI UR46, URZ, 0x4, UR45                  // tile = local_tok >> 4
+    UIMAD UR47, UR24, -0x6230, UR38                     // local_tok = tok - side*25136 (preserve UR44:45!)
+    USHF.R.U32.HI UR46, URZ, 0x4, UR47                  // tile = local_tok >> 4
     LDCU.64 UR48, c[0x0][UR50+0x380]                    // w_own ptr
-    ULOP3.LUT UR45, UR45, 0xf, URZ, 0xc0, !UPT          // row = local_tok & 15
-    USHF.R.U32.HI UR56, URZ, 0x2, UR45                  // wq = row >> 2
-    ULOP3.LUT UR57, UR45, 0x3, URZ, 0xc0, !UPT          // r4 = row & 3
+    ULOP3.LUT UR47, UR47, 0xf, URZ, 0xc0, !UPT          // row = local_tok & 15
+    USHF.R.U32.HI UR56, URZ, 0x2, UR47                  // wq = row >> 2
+    ULOP3.LUT UR57, UR47, 0x3, URZ, 0xc0, !UPT          // r4 = row & 3
     UIMAD UR46, UR4, 0x108, UR46                        // lm_stage_idx = n_layers*264 + tile
     UIMAD.WIDE.U32 UR48, UR46, 0x6000, UR48             // &w_own[lm_stage]
     LOP3.LUT R35, R17, 0x10, RZ, 0xc0, !PT              // bit 4

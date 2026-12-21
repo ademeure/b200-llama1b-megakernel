@@ -458,8 +458,13 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
     gpu = summary["gpu"]
     spec_name = summary["model_spec"]
     cfg = summary["config"]
+    arch = next(
+        (m.get("topology", {}).get("arch") for m in summary.get("arm_meta", {}).values() if m.get("topology")),
+        None,
+    )
+    gpu_tag = f"{gpu.get('name', 'Blackwell')} ({arch})" if arch else str(gpu.get("name", "Blackwell"))
     lines.append(
-        f"## B200 {spec_name} Paired Benchmark ({summary['n_prompts']} prompts x {summary['n_processes']} proc)"
+        f"## {gpu_tag} {spec_name} Paired Benchmark ({summary['n_prompts']} prompts x {summary['n_processes']} proc)"
     )
     lines.append(
         f"GPU: `{gpu.get('name', 'unknown')}` | Driver: `{gpu.get('driver', '?')}` | "
@@ -543,7 +548,7 @@ def run_gpt2_bench(args: argparse.Namespace) -> None:
     configure_strict_torch()
     fixture_paths = ensure_fixtures(model_dir, prompt_items, Path(args.fixture_dir), num_steps=args.steps)
     cache_dir = Path(args.cache_dir)
-    needed_packs = {"bf16"} | {a for a in arms_names if a in ("bf16", "lm_f8", "f8c12")}
+    needed_packs = {a for a in arms_names if a in ("bf16", "lm_f8", "f8c12")}
     for eng in sorted(needed_packs):
         load_or_pack_gpt2(model_dir, spec_name, eng, cache_dir=cache_dir)
 

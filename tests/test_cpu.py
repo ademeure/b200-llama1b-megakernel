@@ -144,6 +144,39 @@ def test_b200_b300_arch_resolution() -> None:
     print("[PASS] B200 (sm_100a) / B300 (sm_103a) cubin resolution & PTX probe target verified")
 
 
+def test_runtime_bounds_guards() -> None:
+    from runtime import MegakernelEngine
+
+    # __init__ guards before touching CUDA driver
+    bad_pack = {"meta": {"n_layers": 16, "lm_tiles16": 8016, "vocab": 128256, "total_stages_per_die": 100}}
+    for bad_ctx in (0, -16, 1 << 20):
+        try:
+            MegakernelEngine("bf16", bad_pack, max_ctx=bad_ctx)
+            raise AssertionError(f"Expected ValueError for max_ctx={bad_ctx}")
+        except ValueError:
+            pass
+
+    # launch() guards via uninitialized instance (fails before driver call)
+    eng = object.__new__(MegakernelEngine)
+    eng.max_ctx = 128
+    eng.vocab = 128256
+    for tid, pos, ns in (
+        (1, 0, 0),
+        (1, 0, 257),
+        (1, -1, 1),
+        (1, 128, 1),
+        (1, 120, 9),
+        (-1, 0, 1),
+        (128256, 0, 1),
+    ):
+        try:
+            eng.launch(token_id=tid, pos=pos, num_steps=ns)
+            raise AssertionError(f"Expected ValueError for launch({tid}, {pos}, {ns})")
+        except ValueError:
+            pass
+    print("[PASS] runtime.py max_ctx, off_act, pos, num_steps, and token_id bounds guards")
+
+
 if __name__ == "__main__":
     test_bf16_roundtrip()
     test_f8c12_roundtrip_and_adversarial()
@@ -152,4 +185,5 @@ if __name__ == "__main__":
     test_rope_and_kv_split()
     test_cubin_checksums()
     test_b200_b300_arch_resolution()
+    test_runtime_bounds_guards()
     print("ALL CPU TESTS PASSED!")

@@ -164,10 +164,10 @@ def ensure_fixtures(
         print(f"[fixtures] generating {len(missing)} HF FP32/BF16 fixtures in {out_dir} ...", file=sys.stderr, flush=True)
         tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
         fp32_model = AutoModelForCausalLM.from_pretrained(
-            str(model_dir), torch_dtype=torch.float32, attn_implementation="eager"
+            str(model_dir), dtype=torch.float32, attn_implementation="eager"
         ).to("cuda").eval()
         bf16_model = AutoModelForCausalLM.from_pretrained(
-            str(model_dir), torch_dtype=torch.bfloat16, attn_implementation="eager"
+            str(model_dir), dtype=torch.bfloat16, attn_implementation="eager"
         ).to("cuda").eval()
         fp32_model.requires_grad_(False)
         bf16_model.requires_grad_(False)
@@ -323,10 +323,10 @@ def evaluate_realized_trajectories(
     print(f"[realized] replaying {len(missing)} new trajectory(ies) ({len(refs)} cached) in HF FP32 + BF16 ...",
           file=sys.stderr, flush=True)
     fp32_m = AutoModelForCausalLM.from_pretrained(
-        str(model_dir), torch_dtype=torch.float32, attn_implementation="eager"
+        str(model_dir), dtype=torch.float32, attn_implementation="eager"
     ).to("cuda").eval()
     bf16_m = AutoModelForCausalLM.from_pretrained(
-        str(model_dir), torch_dtype=torch.bfloat16, attn_implementation="eager"
+        str(model_dir), dtype=torch.bfloat16, attn_implementation="eager"
     ).to("cuda").eval()
     fp32_m.requires_grad_(False)
     bf16_m.requires_grad_(False)
@@ -571,7 +571,9 @@ def aggregate_receipts(receipts: list[dict[str, Any]]) -> dict[str, Any]:
         std_us = statistics.stdev(arm_proc_means[a]) if len(arm_proc_means[a]) > 1 else 0.0
         tok_s = 1e6 / mean_us
         eff_tbs = MODEL_BF16_BYTES / (mean_us * 1e-6) / 1e12
-        raw_bytes = F8C12_RAW_BYTES if a == "f8c12" else MODEL_BF16_BYTES
+        meta_a = receipts[0]["arm_meta"].get(a, {})
+        pack_raw = meta_a.get("pack_meta", {}).get("raw_weight_bytes")
+        raw_bytes = float(pack_raw) if pack_raw is not None else (F8C12_RAW_BYTES if a == "f8c12" else MODEL_BF16_BYTES)
         raw_tbs = raw_bytes / (mean_us * 1e-6) / 1e12
         latency_summary[a] = {
             "mean_us_per_step": mean_us,
@@ -631,6 +633,7 @@ def aggregate_receipts(receipts: list[dict[str, Any]]) -> dict[str, Any]:
         "n_prompts": len(prompts),
         "prompts": prompts,
         "arms": arms,
+        "config": receipts[0]["config"],
         "gpu": receipts[0]["telemetry_before"],
         "arm_meta": receipts[0]["arm_meta"],
         "latency": latency_summary,
@@ -642,10 +645,19 @@ def aggregate_receipts(receipts: list[dict[str, Any]]) -> dict[str, Any]:
 def format_markdown_report(summary: dict[str, Any]) -> str:
     lines = []
     gpu = summary["gpu"]
-    lines.append(f"## B200 Llama-3.2-1B Paired Benchmark ({summary['n_prompts']} prompts x {summary['n_processes']} proc)")
+    cfg = summary.get("config", {"steps": DECODE_STEPS, "max_ctx": 16384})
+    arch = next(
+        (m.get("topology", {}).get("arch") for m in summary.get("arm_meta", {}).values() if m.get("topology")),
+        None,
+    )
+    gpu_tag = f"{gpu.get('name', 'Blackwell')} ({arch})" if arch else str(gpu.get("name", "Blackwell"))
+    lines.append(
+        f"## {gpu_tag} Llama-3.2-1B Paired Benchmark ({summary['n_prompts']} prompts x {summary['n_processes']} proc)"
+    )
     lines.append(
         f"GPU: `{gpu.get('name', 'unknown')}` | Driver: `{gpu.get('driver', '?')}` | "
-        f"Workload: Batch 1, 32 input tokens, 128 outputs (127 timed steps), KV capacity 16,384\n"
+        f"Workload: Batch 1, 32 input tokens, {cfg['steps'] + 1} outputs ({cfg['steps']} timed steps), "
+        f"KV capacity {cfg['max_ctx']:,}\n"
     )
     lines.append("| Arm | µs/step | tok/s | Eff HBM3e TB/s | Raw HBM3e TB/s | Placed / Cluster |")
     lines.append("|---|---:|---:|---:|---:|---|")
@@ -717,6 +729,14 @@ def main() -> None:
     p.add_argument("--allow-unplaced", action="store_true", help="Allow unplaced fallback on driver < 13.4")
     p.add_argument("--_worker-replicate", type=int, default=None, help=argparse.SUPPRESS)
     args = p.parse_args()
+    if args.samples < 2 or args.samples % 2 != 0:
+        raise ValueError(f"--samples must be even and >= 2 (got {args.samples})")
+    if args.steps < 1:
+        raise ValueError(f"--steps must be >= 1 (got {args.steps})")
+    if args.processes < 1:
+        raise ValueError(f"--processes must be >= 1 (got {args.processes})")
+    if args.max_ctx <= PREFIX_LEN + args.steps - 1:
+        raise ValueError(f"--max-ctx ({args.max_ctx}) too small for prefix {PREFIX_LEN} + {args.steps} steps")
 
     from bench_gpt2 import is_gpt2_model, run_gpt2_bench
     if is_gpt2_model(args.model):
