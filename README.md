@@ -13,7 +13,7 @@ The [kernel code](kernels/llama1b_b200_bf16.cu) is complex but has a lot of docu
 Standalone runtime, **`RESULTS.md`-comparable benchmark & FP64 numerical fidelity suite**, and **minimalist interactive chat/completion CLI** for **7 hand-written single-block pure-SASS persistent decode megakernels** on a **Dual-Die Single-GPU (1× NVIDIA B200 `sm_100a` / 1× NVIDIA B300 `sm_103a`)** — **0 spills, 0 stack, 0 `MEMBAR`, and 0 skipped escapes** on every F8C12 kernel:
 
 | Model | Engine | SASS Insns (Active / ELF) | Bits/Weight | Architecture | Highlight (1× B200 / 1× B300) |
-|---|---|---|---:|---:|---|---|
+|---|---|---:|---:|---|---|
 | **Llama-3.2-1B** | `bf16` | **1,746** / 1,761 | 16.00 | N=2 Megatron-TP (`cl=2`, `pf=1408`) | **3,053.3 tok/s** B200 `74/74` (**7.54 TB/s** eq. / **7.422 TB/s** NCU) · **3,001.0** B300 `74/74` |
 | **Llama-3.2-1B** | `f8c12` | **2,096** / 2,111 | 12.02 | N=2 TP + F8C12, adaptive `pf=1408/2048` (`cl=2`) | **3,838.6 tok/s** B200 `chat.py` (**7.036 TB/s** NCU) · **3,814.9** B300 `74/74` |
 | **GPT-2 XL (1.5B)** | `bf16` | **2,560** / 2,578 *(2,577 `103a`)* | 16.00 | N=2 Megatron-TP (`832/768`, `cl=4`, `pf=1024`) | **2,095.9 tok/s** B200 `70/78` (**6.52 TB/s** eq. / **6.330** prior NCU) · **2,100.2** B300 `74/74` |
